@@ -29,6 +29,7 @@ API_PORT=3001
 DATABASE_PATH=./data/app.db
 JWT_SECRET=your-secret-key
 CORS_ORIGIN=http://localhost:8080
+APP_URL=http://localhost:8080
 
 # SMTP (optional - for sending invoices/invites via email)
 SMTP_HOST=smtp.gmail.com
@@ -47,10 +48,23 @@ npm run dev
 Frontend: http://localhost:8080
 Backend API: http://localhost:3001/api
 
+## Isolated Docker workspace
+
+Use `compose.ui.yml` to run a separate instance on [127.0.0.1:18102](http://127.0.0.1:18102). It has its own Docker volumes for SQLite and uploads. Create the local environment file once:
+
+```sh
+umask 077
+test -f .env.ui.local || printf 'JWT_SECRET=%s\nAPP_URL=http://127.0.0.1:18102\n' "$(openssl rand -hex 32)" > .env.ui.local
+docker compose -f compose.ui.yml up -d --build --wait
+curl -fsS http://127.0.0.1:18102/api/health
+```
+
+Use `docker compose -f compose.ui.yml stop` to stop it and `docker compose -f compose.ui.yml start` to resume. Add the optional SMTP variables to `.env.ui.local` and set `APP_URL` to the address recipients will open for invitations and password resets. Apply changes with `docker compose -f compose.ui.yml up -d --wait`.
+
 ## Default login
 
 - Email: `admin@localhost`
-- Password: `admin123`
+- On a fresh database, open the login page and set the initial owner's password (at least 8 characters).
 
 ## Scripts
 

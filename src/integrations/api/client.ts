@@ -52,9 +52,10 @@ class QueryBuilder<T = any> {
     this.queryParams = new URLSearchParams();
   }
 
-  select(fields: string = '*', options?: { count?: 'exact' }): this {
+  select(fields: string = '*', options?: { count?: 'exact'; head?: boolean }): this {
     this.selectFields = fields;
     this.queryParams.set('select', fields);
+    if (options?.head) this.limit(0);
     if (options?.count) {
       this.countType = options.count;
       this.queryParams.set('count', options.count);
@@ -323,8 +324,8 @@ class StorageClient {
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        return { data: null, error };
+        const error = await response.json().catch(()=>null);
+        return { data:null, error:{message:error?.error || 'Upload failed.'} };
       }
 
       const data = await response.json();
@@ -339,10 +340,11 @@ class StorageClient {
       for (const path of paths) {
         // Encode the path properly for URLs
         const encodedPath = encodeURIComponent(path);
-        await fetch(`${API_URL}/storage/${this.bucket}/${encodedPath}`, {
+        const response = await fetch(`${API_URL}/storage/${this.bucket}/${encodedPath}`, {
           method: 'DELETE',
           headers: getAuthHeaders(),
         });
+        if (!response.ok) throw new Error('Unable to remove the file.');
       }
       return { error: null };
     } catch (error) {
@@ -367,6 +369,7 @@ const auth = {
     try {
       const response = await fetch(`${API_URL}/auth/login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
@@ -423,6 +426,7 @@ const auth = {
   async signOut() {
     setAuthToken(null);
     authStateListeners.forEach(listener => listener('SIGNED_OUT', null));
+    await fetch(`${API_URL}/auth/logout`, { method: 'POST', credentials: 'include' }).catch(() => null);
     return { error: null };
   },
 
@@ -433,6 +437,7 @@ const auth = {
 
     try {
       const response = await fetch(`${API_URL}/auth/session`, {
+        credentials: 'include',
         headers: getAuthHeaders(),
       });
 

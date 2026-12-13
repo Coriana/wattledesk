@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { format, startOfYear } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
 
 interface PLData {
   income: number;
@@ -16,62 +17,60 @@ interface PLData {
 }
 
 export default function ProfitLossReport() {
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<PLData | null>(null);
   const [incomeByClient, setIncomeByClient] = useState<{ name: string; amount: number }[]>([]);
   const [expensesByCategory, setExpensesByCategory] = useState<{ category: string; amount: number }[]>([]);
   const [purchasesByVendor, setPurchasesByVendor] = useState<{ name: string; amount: number }[]>([]);
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
-  };
+  const { formatCurrency } = useBranding();
 
-  async function fetchReport() {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
 
-    // Fetch paid invoices (income)
+    // Accrual basis, excluding sales tax.
     const { data: invoices } = await supabase
       .from('invoices')
-      .select('total, amount_paid, status, client_id, clients(name)')
-      .in('status', ['paid', 'partially_paid'])
+      .select('subtotal, status, client_id, clients(name)')
+      .in('status', ['sent','overdue','paid','partially_paid','written_off'])
       .gte('issue_date', startDate)
       .lte('issue_date', endDate);
 
     // Fetch written off invoices (bad debt)
     const { data: writtenOffInvoices } = await supabase
       .from('invoices')
-      .select('total, amount_paid')
+      .select('total, subtotal, amount_paid')
       .eq('status', 'written_off')
       .gte('issue_date', startDate)
       .lte('issue_date', endDate);
 
-    // Fetch expenses
+    // A purchase allocation is already included in the purchase amount.
     const { data: expenses } = await supabase
       .from('expenses')
       .select('amount, category')
+      .is('purchase_id', null)
       .gte('date', startDate)
       .lte('date', endDate);
 
     // Fetch purchases (bills paid)
     const { data: purchases } = await supabase
       .from('purchases')
-      .select('total, vendor_name, vendors(name)')
+      .select('amount, vendor_name, vendor_id, vendors(name)')
       .gte('date', startDate)
       .lte('date', endDate);
 
     // Calculate totals
-    const income = (invoices || []).reduce((sum, inv) => sum + (inv.amount_paid || 0), 0);
-    const writtenOff = (writtenOffInvoices || []).reduce((sum, inv) => sum + ((inv.total || 0) - (inv.amount_paid || 0)), 0);
+    const income = (invoices || []).reduce((sum, inv) => sum + (inv.subtotal || 0), 0);
+    const writtenOff = (writtenOffInvoices || []).reduce((sum, inv) => sum + (inv.total ? inv.subtotal*Math.max(0,inv.total-inv.amount_paid)/inv.total : 0), 0);
     const totalExpenses = (expenses || []).reduce((sum, exp) => sum + (exp.amount || 0), 0);
-    const totalPurchases = (purchases || []).reduce((sum, p) => sum + (p.total || 0), 0);
+    const totalPurchases = (purchases || []).reduce((sum, p) => sum + (p.amount || 0), 0);
 
     // Group income by client
     const clientMap = new Map<string, number>();
     (invoices || []).forEach(inv => {
-      const clientName = (inv.clients as any)?.name || 'Unknown';
-      clientMap.set(clientName, (clientMap.get(clientName) || 0) + (inv.amount_paid || 0));
+      const clientName = inv.clients?.name || 'Unknown';
+      clientMap.set(clientName, (clientMap.get(clientName) || 0) + (inv.subtotal || 0));
     });
     const clientBreakdown = Array.from(clientMap.entries())
       .map(([name, amount]) => ({ name, amount }))
@@ -90,8 +89,8 @@ export default function ProfitLossReport() {
     // Group purchases by vendor
     const vendorMap = new Map<string, number>();
     (purchases || []).forEach(p => {
-      const vendorName = (p.vendors as any)?.name || p.vendor_name || 'Unknown';
-      vendorMap.set(vendorName, (vendorMap.get(vendorName) || 0) + (p.total || 0));
+      const vendorName = p.vendors?.name || p.vendor_name || 'Unknown';
+      vendorMap.set(vendorName, (vendorMap.get(vendorName) || 0) + (p.amount || 0));
     });
     const vendorBreakdown = Array.from(vendorMap.entries())
       .map(([name, amount]) => ({ name, amount }))
@@ -108,11 +107,11 @@ export default function ProfitLossReport() {
     setExpensesByCategory(catBreakdown);
     setPurchasesByVendor(vendorBreakdown);
     setLoading(false);
-  }
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   return (
     <div className="space-y-6">
@@ -123,16 +122,16 @@ export default function ProfitLossReport() {
         <CardContent>
           <div className="flex gap-4 items-end">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start"
                 type="date"
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
               />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end"
                 type="date"
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}

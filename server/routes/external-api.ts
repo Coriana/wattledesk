@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { queryAll, queryOne, execute } from '../db/database.js';
 import { getUserPermission } from '../middleware/auth.js';
 import { logActivity, getEntityName, loggedTables } from '../utils/activityLogger.js';
+import { workEntryLocked } from '../utils/workEntries.js';
 
 const router = Router();
 
@@ -52,7 +53,7 @@ async function validateApiKey(req: Request) {
   const rawKey = authHeader.replace('Bearer ', '').trim();
   const hash = sha256(rawKey);
 
-  const keyRow = queryOne<any>(
+  const keyRow = queryOne<{id:string;user_id:string;scopes:string;is_active:number;expires_at:string}>(
     'SELECT id, user_id, key_hash, scopes, is_active, expires_at FROM api_keys WHERE key_hash = ? LIMIT 1',
     [hash]
   ).data;
@@ -78,7 +79,7 @@ async function logRequest(data: {
   method: string;
   status_code: number;
   response_summary?: string;
-  request_body?: any;
+  request_body?: unknown;
   duration_ms?: number;
   ip_address?: string;
   user_agent?: string;
@@ -110,7 +111,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
   const resourceParam = Array.isArray(req.params.resource) ? req.params.resource[0] : req.params.resource;
   const idParam = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
 
-  if (!resourceParam || !RESOURCE_MAP[resourceParam]) {
+  if (!resourceParam || !Object.hasOwn(RESOURCE_MAP,resourceParam)) {
     res.status(400).json({ error: 'Invalid resource', available_resources: Object.keys(RESOURCE_MAP) });
     return;
   }
@@ -124,7 +125,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
   const { apiKeyId, userId, scopes } = auth;
   const { table, resource: permResource } = RESOURCE_MAP[resourceParam];
 
-  if (!scopes.includes('*') && !scopes.includes(permResource)) {
+  if (!scopes.includes('*') && !scopes.includes(permResource) && !(table==='items' && scopes.includes('items'))) {
     res.status(403).json({ error: 'API key does not have access to this resource' });
     return;
   }
@@ -143,15 +144,36 @@ const handleExternalRequest = async (req: Request, res: Response) => {
     return;
   }
 
+  if (req.method !== 'GET') {
+    if (table==='profiles' || table==='payments') {
+      return void res.status(403).json({error:'Use team or billing controls to update this resource.'});
+    }
+    const columns = Object.keys(req.body || {});
+    if (columns.some(key=>!/^[a-z_][a-z0-9_]*$/.test(key))) {
+      return void res.status(400).json({error:'Invalid column name.'});
+    }
+    if (workEntryLocked(table, req.method, idParam, req.body)) {
+      return void res.status(409).json({error:'Edit an individual entry that is not linked to an invoice or purchase.'});
+    }
+    if (table==='invoices' && (req.body?.status && req.body.status!=='draft' || req.body?.amount_paid ||
+        req.method!=='POST' && !queryOne("SELECT 1 FROM invoices WHERE id=? AND status='draft'", [idParam]).data)) {
+      return void res.status(409).json({error:'Only draft invoices can be modified here.'});
+    }
+    if (table==='bank_transactions' && (req.method!=='POST' || columns.some(key=>['is_reconciled','matched_payment_id','matched_purchase_id','balance_effect'].includes(key)))) {
+      return void res.status(403).json({error:'Use statement matching to reconcile bank entries.'});
+    }
+  }
+
   try {
-    let result: any = null;
+    let result: Record<string, unknown> | Record<string, unknown>[] | null = null;
     let statusCode = 200;
 
     if (req.method === 'GET') {
+      const fields = table==='profiles' ? 'id,full_name,email,phone,job_title,department,is_active' : '*';
       if (idParam) {
-        result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+        result = queryOne<Record<string, unknown>>(`SELECT ${fields} FROM ${table} WHERE id = ?`, [idParam]).data;
       } else {
-        result = queryAll<any>(`SELECT * FROM ${table} LIMIT 100`).data || [];
+        result = queryAll<Record<string, unknown>>(`SELECT ${fields} FROM ${table} LIMIT 100`).data || [];
       }
     } else if (req.method === 'POST') {
       const payload = req.body || {};
@@ -182,7 +204,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       
-      result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [payload.id]).data;
+      result = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [payload.id]).data;
       statusCode = 201;
       
       // Log activity for API create
@@ -205,7 +227,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       // Fetch old record before update for activity logging
-      const oldRecord = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      const oldRecord = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       if (!oldRecord) {
         res.status(404).json({ error: 'Record not found' });
@@ -222,7 +244,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       
-      result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      result = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       // Log activity for API update
       if (result && loggedTables.has(table)) {
@@ -244,7 +266,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       // Fetch record before delete for activity logging
-      const oldRecord = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      const oldRecord = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       if (!oldRecord) {
         res.status(404).json({ error: 'Record not found' });
@@ -298,16 +320,17 @@ const handleExternalRequest = async (req: Request, res: Response) => {
     }
 
     res.status(statusCode).json({ data: result });
-  } catch (error: any) {
+  } catch (error) {
+    const message = (error as Error).message;
     await logRequest({
       api_key_id: apiKeyId,
       endpoint: `/${resourceParam}${idParam ? `/${idParam}` : ''}`,
       method: req.method,
       status_code: 500,
-      response_summary: `Error: ${error.message}`,
+      response_summary: `Error: ${message}`,
       duration_ms: Date.now() - startTime,
     });
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: message });
   }
 };
 

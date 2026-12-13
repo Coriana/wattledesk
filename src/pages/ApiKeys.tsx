@@ -1,5 +1,7 @@
-import { useState, useEffect } from 'react';
-import { supabase } from '@/integrations/supabase/client';
+import { useCallback, useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { Key, Plus, Trash2, Copy, Clock, Shield, Activity, AlertTriangle } from 'lucide-react';
+import { format, formatDistanceToNow } from 'date-fns';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -12,8 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/contexts/PermissionContext';
-import { Key, Plus, Trash2, Copy, Clock, Shield, Activity, AlertTriangle } from 'lucide-react';
-import { format, formatDistanceToNow } from 'date-fns';
+import { supabase } from '@/integrations/supabase/client';
 
 interface ApiKey {
   id: string;
@@ -56,9 +57,12 @@ const AVAILABLE_SCOPES = [
   { value: 'assets', label: 'Assets' },
   { value: 'issues', label: 'Issues' },
   { value: 'vendors', label: 'Vendors' },
-  { value: 'items', label: 'Inventory Items' },
+  { value: 'inventory', label: 'Inventory Items' },
   { value: 'expenses', label: 'Expenses' },
   { value: 'banking', label: 'Banking' },
+  { value: 'locations', label: 'Locations' },
+  { value: 'kb', label: 'Knowledge base' },
+  { value: 'team', label: 'Team directory' },
 ];
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
@@ -76,7 +80,8 @@ export default function ApiKeys() {
   const [showKeyDialog, setShowKeyDialog] = useState(false);
   const [newKeyValue, setNewKeyValue] = useState('');
   const [selectedKeyLogs, setSelectedKeyLogs] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState('keys');
+  const [params,setParams] = useSearchParams();
+  const activeTab = params.get('tab') || 'keys';
   
   // Create form state
   const [newKeyName, setNewKeyName] = useState('');
@@ -86,14 +91,7 @@ export default function ApiKeys() {
 
   const canManageKeys = canWrite('api_keys') || isOwner;
 
-  useEffect(() => {
-    fetchApiKeys();
-    if (isOwner) {
-      fetchProfiles();
-    }
-  }, [isOwner]);
-
-  const fetchApiKeys = async () => {
+  const fetchApiKeys = useCallback(async () => {
     try {
       const { data, error } = await supabase
         .from('api_keys')
@@ -101,20 +99,21 @@ export default function ApiKeys() {
         .order('created_at', { ascending: false });
 
       if (error) throw error;
-      setApiKeys(data || []);
+      setApiKeys((data || []).map(key=>({...key, scopes: key.scopes ?? ['*']})));
     } catch (error) {
       console.error('Error fetching API keys:', error);
       toast({ title: 'Error', description: 'Failed to load API keys', variant: 'destructive' });
     } finally {
       setLoading(false);
     }
-  };
+  }, [toast]);
 
   const fetchProfiles = async () => {
     try {
       const { data, error } = await supabase
         .from('profiles')
         .select('id, full_name, email')
+        .eq('is_active', true)
         .order('full_name');
 
       if (error) throw error;
@@ -124,7 +123,7 @@ export default function ApiKeys() {
     }
   };
 
-  const fetchLogsForKey = async (keyId: string | null) => {
+  const fetchLogsForKey = useCallback(async (keyId: string | null) => {
     try {
       let query = supabase
         .from('api_request_log')
@@ -167,10 +166,21 @@ export default function ApiKeys() {
       console.error('Error fetching logs:', error);
       toast({ title: 'Error', description: 'Failed to load request logs', variant: 'destructive' });
     }
-  };
+  }, [toast]);
+
+  useEffect(() => {
+    fetchApiKeys();
+    if (isOwner) fetchProfiles();
+  }, [isOwner, fetchApiKeys]);
+
+  const logKey = params.get('key');
+  useEffect(() => {
+    if (activeTab === 'logs') fetchLogsForKey(logKey);
+  }, [activeTab, logKey, fetchLogsForKey]);
 
   const fetchAllLogs = async () => {
-    await fetchLogsForKey(null);
+    if (logKey) setParams({tab:'logs'}, {replace:true});
+    else await fetchLogsForKey(null);
   };
 
   const handleCreateKey = async () => {
@@ -221,9 +231,9 @@ export default function ApiKeys() {
       
       fetchApiKeys();
       toast({ title: 'Success', description: 'API key created successfully' });
-    } catch (error: any) {
+    } catch (error) {
       console.error('Error creating API key:', error);
-      toast({ title: 'Error', description: error.message || 'Failed to create API key', variant: 'destructive' });
+      toast({ title: 'Error', description: (error as Error).message || 'Failed to create API key', variant: 'destructive' });
     }
   };
 
@@ -332,12 +342,7 @@ export default function ApiKeys() {
         </Button>
       </div>
 
-      <Tabs value={activeTab} onValueChange={(value) => {
-        setActiveTab(value);
-        if (value === 'logs' && requestLogs.length === 0) {
-          fetchAllLogs();
-        }
-      }} className="space-y-4">
+      <Tabs value={activeTab} onValueChange={tab => setParams({tab},{replace:true})} className="space-y-4">
         <TabsList>
           <TabsTrigger value="keys" className="flex items-center gap-2">
             <Key className="h-4 w-4" />
@@ -390,7 +395,8 @@ export default function ApiKeys() {
                         </TableCell>
                         <TableCell>
                           <div className="flex flex-wrap gap-1">
-                            {key.scopes.length === 0 || key.scopes.includes('*') ? (
+                            {!key.scopes.length && <Badge variant="outline">None</Badge>}
+                            {key.scopes.includes('*') ? (
                               <Badge variant="secondary">All</Badge>
                             ) : (
                               key.scopes.slice(0, 3).map((scope) => (
@@ -433,17 +439,16 @@ export default function ApiKeys() {
                               variant="ghost"
                               size="sm"
                               title="View request logs for this key"
-                              onClick={() => {
-                                fetchLogsForKey(key.id);
-                                setActiveTab('logs');
-                              }}
+                              aria-label={`View logs for ${key.name}`}
+                              onClick={() => setParams({tab:'logs',key:key.id},{replace:true})}
                             >
                               <Activity className="h-4 w-4" />
                             </Button>
-                            {key.is_active && (
+                            {!!key.is_active && (
                               <Button
                                 variant="ghost"
                                 size="sm"
+                                aria-label={`Revoke ${key.name}`}
                                 onClick={() => handleRevokeKey(key.id)}
                               >
                                 <AlertTriangle className="h-4 w-4" />
@@ -452,6 +457,7 @@ export default function ApiKeys() {
                             <Button
                               variant="ghost"
                               size="sm"
+                              aria-label={`Delete ${key.name}`}
                               onClick={() => handleDeleteKey(key.id)}
                             >
                               <Trash2 className="h-4 w-4 text-destructive" />
@@ -583,7 +589,7 @@ export default function ApiKeys() {
               <div>
                 <Label htmlFor="keyUser">User (Service Account)</Label>
                 <Select value={newKeyUserId} onValueChange={setNewKeyUserId}>
-                  <SelectTrigger>
+                  <SelectTrigger id="keyUser">
                     <SelectValue placeholder="Select user (defaults to you)" />
                   </SelectTrigger>
                   <SelectContent>
@@ -630,7 +636,7 @@ export default function ApiKeys() {
             <div>
               <Label htmlFor="keyExpiry">Expiration</Label>
               <Select value={newKeyExpiry} onValueChange={setNewKeyExpiry}>
-                <SelectTrigger>
+                <SelectTrigger id="keyExpiry">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -645,7 +651,7 @@ export default function ApiKeys() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowCreateDialog(false)}>Cancel</Button>
-            <Button onClick={handleCreateKey}>Create Key</Button>
+            <Button disabled={!newKeyName.trim() || !newKeyScopes.length} onClick={handleCreateKey}>Create Key</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

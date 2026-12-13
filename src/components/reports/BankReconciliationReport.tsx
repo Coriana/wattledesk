@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { format, startOfMonth, endOfMonth, startOfYear } from 'date-fns';
+import { format } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
 import { Progress } from '@/components/ui/progress';
 import { CheckCircle2, XCircle, ArrowUpCircle, ArrowDownCircle } from 'lucide-react';
 
@@ -31,8 +33,7 @@ interface UnreconciledTransaction {
 }
 
 export default function BankReconciliationReport() {
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const [loading, setLoading] = useState(false);
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [unreconciledTransactions, setUnreconciledTransactions] = useState<UnreconciledTransaction[]>([]);
@@ -45,18 +46,15 @@ export default function BankReconciliationReport() {
     netCashFlow: 0,
   });
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
-  };
+  const { formatCurrency } = useBranding();
 
-  async function fetchReport() {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
 
-    // Fetch all bank accounts
+    // Inactive accounts can still have statement entries in the selected period.
     const { data: bankAccounts } = await supabase
       .from('bank_accounts')
-      .select('id, name')
-      .eq('is_active', true);
+      .select('id, name');
 
     // Fetch all transactions in date range
     const { data: transactions } = await supabase
@@ -135,11 +133,11 @@ export default function BankReconciliationReport() {
     setUnreconciledTransactions(unreconciled.slice(0, 20)); // Show top 20
     setTotals(totalStats);
     setLoading(false);
-  }
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const reconciliationPercentage = totals.totalTransactions > 0 
     ? (totals.reconciledCount / totals.totalTransactions) * 100 
@@ -154,16 +152,16 @@ export default function BankReconciliationReport() {
         <CardContent>
           <div className="flex gap-4 items-end">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start"
                 type="date"
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
               />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end"
                 type="date"
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
@@ -235,7 +233,7 @@ export default function BankReconciliationReport() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <Progress value={reconciliationPercentage} className="h-3" />
+          <Progress aria-label="Transactions reconciled" aria-valuenow={Number(reconciliationPercentage.toFixed(1))} value={reconciliationPercentage} className="h-3" />
           <p className="text-sm text-muted-foreground mt-2">
             Net Cash Flow: <span className={totals.netCashFlow >= 0 ? 'text-green-600 font-medium' : 'text-red-600 font-medium'}>
               {formatCurrency(totals.netCashFlow)}

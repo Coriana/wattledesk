@@ -26,6 +26,9 @@ import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { ArrowLeft, Plus, Edit, CreditCard, Package, Receipt, AlertTriangle, Users, Save } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { useBranding } from '@/contexts/BrandingContext';
+import { usePermissions } from '@/contexts/PermissionContext';
 import LocationSelector from '@/components/LocationSelector';
 import type { Tables } from '@/integrations/supabase/types';
 
@@ -295,12 +298,10 @@ export default function VendorDetail() {
     }
   }
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', {
-      style: 'currency',
-      currency: 'AUD',
-    }).format(amount);
-  };
+  const {formatCurrency} = useBranding();
+  const {back} = useWorkspace(vendor?.name);
+  const {canWrite,canRead} = usePermissions();
+  const writable = canWrite('vendors');
 
   const formatDate = (date: string) => {
     return new Date(date).toLocaleDateString('en-AU');
@@ -317,14 +318,14 @@ export default function VendorDetail() {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
-        <Button variant="ghost" size="icon" onClick={() => navigate('/vendors')}>
+        <Button aria-label="Back to vendors" variant="ghost" size="icon" onClick={() => navigate(back)}>
           <ArrowLeft className="h-4 w-4" />
         </Button>
         <div className="flex-1">
           <h1 className="text-3xl font-bold tracking-tight">{vendor.name}</h1>
-          <p className="text-muted-foreground">Vendor Details</p>
+          {canRead('payments') && canRead('purchases') && <Link className="quiet-link" to={`/payments?tab=sent&vendor_id=${id}`}>View supplier payments →</Link>}
         </div>
-        <div className="flex gap-2">
+        <div className={writable?'flex flex-wrap gap-2':'hidden'}>
           <Dialog open={creditDialogOpen} onOpenChange={setCreditDialogOpen}>
             <DialogTrigger asChild>
               <Button variant="outline">
@@ -543,7 +544,7 @@ export default function VendorDetail() {
           <div className="flex justify-end">
             <Dialog open={contactDialogOpen} onOpenChange={setContactDialogOpen}>
               <DialogTrigger asChild>
-                <Button>
+                <Button className={writable?'':'hidden'}>
                   <Plus className="h-4 w-4 mr-2" />
                   Add Contact
                 </Button>
@@ -701,7 +702,7 @@ export default function VendorDetail() {
                       <TableRow key={contact.id}>
                         <TableCell className="font-medium">
                           {contact.name}
-                          {contact.is_primary && (
+                          {!!contact.is_primary && (
                             <Badge variant="outline" className="ml-2">Primary</Badge>
                           )}
                         </TableCell>
@@ -714,7 +715,7 @@ export default function VendorDetail() {
                           </Badge>
                         </TableCell>
                         <TableCell>
-                          <Button variant="ghost" size="sm" onClick={() => setEditingContact(contact)}>
+                          <Button className={writable?'':'hidden'} aria-label="Edit contact" variant="ghost" size="sm" onClick={() => setEditingContact(contact)}>
                             <Edit className="h-4 w-4" />
                           </Button>
                         </TableCell>
@@ -811,7 +812,7 @@ export default function VendorDetail() {
 
         <TabsContent value="issues" className="space-y-4">
           <div className="flex justify-end">
-            <Button onClick={() => navigate(`/issues?vendor=${id}`)}>
+            <Button onClick={() => navigate(`/issues?vendor_id=${id}`)}>
               <Plus className="h-4 w-4 mr-2" />
               Create Issue
             </Button>

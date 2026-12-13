@@ -1,13 +1,15 @@
 import { Router, Response } from 'express';
-import { queryOne } from '../db/database.js';
+import { execute, queryAll, queryOne } from '../db/database.js';
+import { logActivity } from '../utils/activityLogger.js';
 import { authMiddleware, AuthRequest, requirePermission } from '../middleware/auth.js';
-import { sendInvoiceEmail, sendInviteEmail } from '../utils/email.js';
+import { sendInvoiceEmail } from '../utils/email.js';
+import { escapeHtml, invoiceIssuer } from '../utils/invoice.js';
 
 const router = Router();
 
 // Send invoice via email
 router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireRead = requirePermission('invoices', 'read');
+  const requireRead = requirePermission('invoices', 'write');
   await requireRead(req, res, async () => {
     const { invoiceId, recipientEmail } = req.body;
 
@@ -32,14 +34,10 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
     const client = invoice.client_id
       ? queryOne<any>('SELECT * FROM clients WHERE id = ?', [invoice.client_id]).data
       : null;
-    const job = invoice.job_id
-      ? queryOne<any>('SELECT * FROM jobs WHERE id = ?', [invoice.job_id]).data
-      : null;
-    const tradingName = job?.trading_name_id
-      ? queryOne<any>('SELECT * FROM trading_names WHERE id = ?', [job.trading_name_id]).data
-      : null;
+    if (['void','written_off'].includes(invoice.status)) return void res.status(409).json({error:'This invoice is closed.'});
+    const {companyDisplayName,displayAbn,paymentDetailsHtml} = invoiceIssuer(invoice.job_id);
 
-    const lines = queryOne<any>(
+    const lines = queryAll<any>(
       'SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY sort_order',
       [invoiceId]
     ).data || [];
@@ -50,17 +48,10 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
     const defaultTaxRate = company?.default_tax_rate_id
       ? queryOne<any>('SELECT name FROM tax_rates WHERE id = ?', [company.default_tax_rate_id]).data
       : null;
-    const taxDisplayName = linesArray[0]?.tax_name || defaultTaxRate?.name || 'GST';
-
-    let companyDisplayName = company?.name || 'Company Name';
-    if (tradingName?.name) {
-      companyDisplayName = `${company?.name || 'Company'} trading as ${tradingName.name}`;
-    } else if (company?.trading_name) {
-      companyDisplayName = `${company.name} trading as ${company.trading_name}`;
-    }
+    const taxDisplayName = escapeHtml(linesArray[0]?.tax_name || defaultTaxRate?.name || 'GST');
 
     const formatCurrency = (amount: number) =>
-      new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
+      new Intl.NumberFormat(company.currency_locale || 'en-AU', { style: 'currency', currency: company.currency || 'AUD' }).format(amount);
 
     const formatDate = (date: string) =>
       new Date(date).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -70,25 +61,25 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
 <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a1a1a; font-size: 14px; line-height: 1.5; padding: 20px; max-width: 800px; margin: 0 auto;">
   <div style="display: flex; justify-content: space-between; margin-bottom: 40px;">
     <div>
-      <div style="font-size: 18px; font-weight: 700;">${companyDisplayName}</div>
+      <div style="font-size: 18px; font-weight: 700;">${escapeHtml(companyDisplayName)}</div>
       <div style="font-size: 12px; color: #666; margin-top: 8px;">
-        ${company?.address || ''}<br>
-        ${company?.email ? `Email: ${company.email}` : ''}<br>
-        ${company?.phone ? `Phone: ${company.phone}` : ''}<br>
-        ${company?.abn ? `ABN: ${company.abn}` : ''}
+        ${escapeHtml(company.address)}<br>
+        ${company.email ? `Email: ${escapeHtml(company.email)}` : ''}<br>
+        ${company.phone ? `Phone: ${escapeHtml(company.phone)}` : ''}<br>
+        ${displayAbn ? `ABN: ${escapeHtml(displayAbn)}` : ''}
       </div>
     </div>
     <div style="text-align: right;">
       <div style="font-size: 32px; font-weight: 700; color: #1a1a1a;">INVOICE</div>
-      <div style="font-size: 14px; color: #666; margin-top: 4px;">${invoice.invoice_number}</div>
+      <div style="font-size: 14px; color: #666; margin-top: 4px;">${escapeHtml(invoice.invoice_number)}</div>
     </div>
   </div>
 
   <div style="display: flex; justify-content: space-between; margin-bottom: 40px; padding: 20px; background: #f8f9fa; border-radius: 8px;">
     <div>
       <div style="font-size: 12px; color: #666; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">Bill To</div>
-      <div style="font-weight: 600;">${client?.name || 'Client'}</div>
-      <div style="color: #666; white-space: pre-line;">${client?.billing_address || ''}</div>
+      <div style="font-weight: 600;">${escapeHtml(client?.name || 'Client')}</div>
+      <div style="color: #666; white-space: pre-line;">${escapeHtml(client?.billing_address)}</div>
     </div>
     <div>
       <div style="font-size: 12px; color: #666; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 4px;">Issue Date</div>
@@ -116,10 +107,10 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
             .map(
               (line: any) => `
         <tr>
-          <td style="padding: 12px; border-bottom: 1px solid #eee;">${line.description}</td>
-          <td style="padding: 12px; border-bottom: 1px solid #eee;">${line.quantity}</td>
+          <td style="padding: 12px; border-bottom: 1px solid #eee;">${escapeHtml(line.description)}</td>
+          <td style="padding: 12px; border-bottom: 1px solid #eee;">${Number(line.quantity)}</td>
           <td style="padding: 12px; border-bottom: 1px solid #eee;">${formatCurrency(line.unit_price)}</td>
-          <td style="padding: 12px; border-bottom: 1px solid #eee;">${line.tax_rate || 0}%</td>
+          <td style="padding: 12px; border-bottom: 1px solid #eee;">${Number(line.tax_rate || 0)}%</td>
           <td style="text-align: right; padding: 12px; border-bottom: 1px solid #eee;">${formatCurrency(line.line_total)}</td>
         </tr>
       `
@@ -160,12 +151,14 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
     </div>
   </div>
 
+  ${paymentDetailsHtml}
+  ${invoice.terms ? `<p>${escapeHtml(invoice.terms)}</p>` : ''}
   ${
     invoice.notes
       ? `
   <div style="margin-top: 40px; padding: 20px; background: #f8f9fa; border-radius: 8px;">
     <div style="font-size: 12px; color: #666; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px;">Notes</div>
-    <div>${invoice.notes}</div>
+    <div>${escapeHtml(invoice.notes)}</div>
   </div>
   `
       : ''
@@ -178,7 +171,9 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
       recipientEmail,
       invoice.invoice_number,
       invoiceHtml,
-      companyDisplayName
+      companyDisplayName,
+      req.body.message,
+      Boolean(req.body.reminder)
     );
 
     if (!result.success) {
@@ -186,40 +181,15 @@ router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Respo
       return;
     }
 
+    if (invoice.status === 'draft') {
+      execute("UPDATE invoices SET status='sent' WHERE id=? AND status='draft'", [invoiceId]);
+    }
+    logActivity({ table:'invoices',action:'updated',entityId:invoiceId,entityName:invoice.invoice_number,userId:req.user!.id,
+      oldValues:invoice,newValues:{...invoice,status:invoice.status==='draft'?'sent':invoice.status,emailed_to:recipientEmail} });
     res.json({ success: true, message: `Invoice sent to ${recipientEmail}` });
   });
 });
 
-// Send team invite via email
-router.post('/send-invite', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireWrite = requirePermission('team', 'write');
-  await requireWrite(req, res, async () => {
-    const { email } = req.body;
-
-    if (!email) {
-      res.status(400).json({ error: 'Email is required' });
-      return;
-    }
-
-    const company = queryOne<any>('SELECT name FROM company_settings LIMIT 1').data;
-    const companyName = company?.name || 'Client Flow';
-
-    // Get inviter name
-    const inviterName = req.user?.full_name || req.user?.email || 'Team Admin';
-
-    // Build signup URL (use origin from request or env)
-    const origin = process.env.APP_URL || 'http://localhost:8080';
-    const signupUrl = `${origin}/signup`;
-
-    const result = await sendInviteEmail(email, inviterName, companyName, signupUrl);
-
-    if (!result.success) {
-      res.status(500).json({ error: result.error || 'Failed to send email' });
-      return;
-    }
-
-    res.json({ success: true, message: `Invitation sent to ${email}` });
-  });
-});
+router.post('/send-invite', (_req,res)=>res.redirect(307,'/api/auth/invite'));
 
 export default router;

@@ -1,0 +1,18 @@
+name: client-flow-ui
+services:
+  app:
+    build: .
+    image: client-flow-ui:local
+    container_name: client-flow-ui
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18102:3001"
+    env_file:
+      - .env.ui.local
+    volumes:
+      - database:/app/data
+      - uploads:/app/server/uploads
+
+volumes:
+  database:
+  uploads:

@@ -1,12 +1,11 @@
 -- Seed data for Client-Flow Application
 
--- Default admin user (password: admin123)
--- Password hash generated with bcrypt, 10 rounds
+-- The initial owner sets a password on first use.
 INSERT OR IGNORE INTO profiles (id, email, password_hash, full_name, is_active)
 VALUES (
   '00000000-0000-0000-0000-000000000001',
   'admin@localhost',
-  '$2b$10$llDRYNQvpjtssfTHTE3g9.QaGliMm3ZCLo7TiUfnYPSVTsIoggXJ2',
+  NULL,
   'Administrator',
   1
 );

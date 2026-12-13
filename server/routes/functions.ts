@@ -1,12 +1,11 @@
 import { Router, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { queryAll, queryOne, execute } from '../db/database.js';
+import { getDatabase, queryAll, queryOne } from '../db/database.js';
 import { authMiddleware, AuthRequest, requirePermission } from '../middleware/auth.js';
+import { logActivity } from '../utils/activityLogger.js';
+import { escapeHtml, invoiceIssuer } from '../utils/invoice.js';
 
 const router = Router();
-
-const formatCurrency = (amount: number) =>
-  new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
 
 const formatDate = (date: string) =>
   new Date(date).toLocaleDateString('en-AU', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -30,21 +29,17 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
     const client = invoice.client_id
       ? queryOne<any>('SELECT * FROM clients WHERE id = ?', [invoice.client_id]).data
       : null;
-    const job = invoice.job_id
-      ? queryOne<any>('SELECT * FROM jobs WHERE id = ?', [invoice.job_id]).data
-      : null;
-    const tradingName = job?.trading_name_id
-      ? queryOne<any>('SELECT * FROM trading_names WHERE id = ?', [job.trading_name_id]).data
-      : null;
+    const {companyDisplayName,displayAbn,paymentDetailsHtml} = invoiceIssuer(invoice.job_id);
 
     const lines = queryAll<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY sort_order', [invoiceId]).data || [];
     const company = queryOne<any>('SELECT * FROM company_settings LIMIT 1').data || {};
+    const formatCurrency = (amount:number) => new Intl.NumberFormat(company.currency_locale || 'en-AU', {style:'currency',currency:company.currency || 'AUD'}).format(amount);
 
     // Get the default tax name from tax_rates or use "GST" as fallback
     const defaultTaxRate = company?.default_tax_rate_id
       ? queryOne<any>('SELECT name FROM tax_rates WHERE id = ?', [company.default_tax_rate_id]).data
       : null;
-    const taxDisplayName = lines[0]?.tax_name || defaultTaxRate?.name || 'GST';
+    const taxDisplayName = escapeHtml(lines[0]?.tax_name || defaultTaxRate?.name || 'GST');
 
     let clientCredit = 0;
     if (invoice.client_id) {
@@ -58,50 +53,6 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
         const overpayment = (inv.amount_paid || 0) - (inv.total || 0);
         return sum + (overpayment > 0 ? overpayment : 0);
       }, 0);
-    }
-
-    let companyDisplayName = company?.name || 'Company Name';
-    if (tradingName?.name) {
-      companyDisplayName = `${company?.name || 'Company'} trading as ${tradingName.name}`;
-    } else if (company?.trading_name) {
-      companyDisplayName = `${company.name} trading as ${company.trading_name}`;
-    }
-
-    // Use trading name ABN if available, otherwise fall back to company ABN
-    const displayAbn = tradingName?.abn || company?.abn;
-
-    let paymentDetailsHtml = '';
-    if (tradingName) {
-      const paymentParts: string[] = [];
-
-      if (tradingName.bank_name || tradingName.bank_bsb || tradingName.bank_account_number) {
-        let bankHtml = '<div style="margin-bottom: 8px;"><strong>Bank Transfer:</strong><br>';
-        if (tradingName.bank_name) bankHtml += `Bank: ${tradingName.bank_name}<br>`;
-        if (tradingName.bank_account_name) bankHtml += `Account Name: ${tradingName.bank_account_name}<br>`;
-        if (tradingName.bank_bsb) bankHtml += `BSB: ${tradingName.bank_bsb}<br>`;
-        if (tradingName.bank_account_number) bankHtml += `Account: ${tradingName.bank_account_number}`;
-        bankHtml += '</div>';
-        paymentParts.push(bankHtml);
-      }
-
-      if (tradingName.paypal_email) {
-        paymentParts.push(`<div style="margin-bottom: 8px;"><strong>PayPal:</strong> ${tradingName.paypal_email}</div>`);
-      }
-
-      if (tradingName.other_payment_details) {
-        paymentParts.push(
-          `<div style="margin-bottom: 8px;"><strong>Other:</strong><br>${tradingName.other_payment_details.replace(/\n/g, '<br>')}</div>`
-        );
-      }
-
-      if (paymentParts.length > 0) {
-        paymentDetailsHtml = `
-          <div class="notes" style="margin-top: 20px;">
-            <div class="notes-label">Payment Details</div>
-            ${paymentParts.join('')}
-          </div>
-        `;
-      }
     }
 
     const html = `
@@ -145,25 +96,25 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
   <div class="invoice">
     <div class="header">
       <div>
-        <div class="company">${companyDisplayName}</div>
+        <div class="company">${escapeHtml(companyDisplayName)}</div>
         <div class="company-details">
-          ${company?.address || ''}<br>
-          ${company?.email ? `Email: ${company.email}` : ''}<br>
-          ${company?.phone ? `Phone: ${company.phone}` : ''}<br>
-          ${displayAbn ? `ABN: ${displayAbn}` : ''}
+          ${escapeHtml(company.address)}<br>
+          ${company.email ? `Email: ${escapeHtml(company.email)}` : ''}<br>
+          ${company.phone ? `Phone: ${escapeHtml(company.phone)}` : ''}<br>
+          ${displayAbn ? `ABN: ${escapeHtml(displayAbn)}` : ''}
         </div>
       </div>
       <div>
         <div class="invoice-title">INVOICE</div>
-        <div class="invoice-number">${invoice.invoice_number}</div>
+        <div class="invoice-number">${escapeHtml(invoice.invoice_number)}</div>
       </div>
     </div>
 
     <div class="meta">
       <div class="meta-section">
         <div class="meta-label">Bill To</div>
-        <div class="client-name">${client?.name || 'Client'}</div>
-        <div class="client-address">${client?.billing_address || ''}</div>
+        <div class="client-name">${escapeHtml(client?.name || 'Client')}</div>
+        <div class="client-address">${escapeHtml(client?.billing_address)}</div>
       </div>
       <div class="meta-section">
         <div class="meta-label">Issue Date</div>
@@ -194,10 +145,10 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
           .map(
             (line: any) => `
           <tr>
-            <td>${line.description}</td>
-            <td>${line.quantity}</td>
+            <td>${escapeHtml(line.description)}</td>
+            <td>${Number(line.quantity)}</td>
             <td>${formatCurrency(line.unit_price)}</td>
-            <td>${line.tax_rate}%</td>
+            <td>${Number(line.tax_rate)}%</td>
             <td>${formatCurrency(line.line_total)}</td>
           </tr>
         `
@@ -225,7 +176,7 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
             ? `
         <div class="totals-row" style="color: #28a745;">
           <span>Account Credit</span>
-          <span>-${formatCurrency(clientCredit)}</span>
+          <span>${formatCurrency(clientCredit)} available</span>
         </div>
         `
             : ''
@@ -242,7 +193,7 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
         }
         <div class="totals-row" style="font-weight: 600;">
           <span>Balance Due</span>
-          <span>${formatCurrency(Math.max(0, invoice.total - (invoice.amount_paid || 0) - clientCredit))}</span>
+          <span>${formatCurrency(['void','written_off'].includes(invoice.status) ? 0 : Math.max(0, invoice.total - (invoice.amount_paid || 0)))}</span>
         </div>
       </div>
     </div>
@@ -257,7 +208,7 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
         invoice.notes
           ? `
         <div class="notes-label">Notes</div>
-        <div>${invoice.notes}</div>
+        <div>${escapeHtml(invoice.notes)}</div>
       `
           : ''
       }
@@ -265,7 +216,7 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
         invoice.terms
           ? `
         <div class="notes-label" style="margin-top: 16px;">Terms</div>
-        <div>${invoice.terms}</div>
+        <div>${escapeHtml(invoice.terms)}</div>
       `
           : ''
       }
@@ -282,6 +233,17 @@ router.post('/generate-invoice-pdf', authMiddleware, async (req: AuthRequest, re
   });
 });
 
+function shiftMonths(value:string,months:number) {
+  const date = new Date(value);
+  const day = date.getUTCDate();
+  date.setUTCMonth(date.getUTCMonth()+months,1);
+  const last = new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+1,0)).getUTCDate();
+  date.setUTCDate(Math.min(day,last));
+  return date.toISOString().slice(0,10);
+}
+
+const interval = (frequency:string)=>frequency==='quarterly'?3:frequency==='yearly'?12:1;
+
 router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
   const requireWrite = requirePermission('invoices', 'write');
   await requireWrite(req, res, async () => {
@@ -293,12 +255,13 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
     ).data || [];
 
     const jobAssets = queryAll<any>(
-      `SELECT * FROM job_assets WHERE is_active = 1 AND next_invoice_date IS NOT NULL`
+      `SELECT * FROM job_assets WHERE is_active = 1 AND next_invoice_date IS NOT NULL
+        AND job_id IN (SELECT id FROM jobs WHERE status='active')`
     ).data || [];
 
     const jobsDueByRecurring = jobs.filter(job => {
       const nextInvoice = new Date(job.next_invoice_date);
-      const leadDays = job.invoice_lead_days || 7;
+      const leadDays = job.invoice_lead_days ?? 7;
       const generateDate = new Date(nextInvoice);
       generateDate.setDate(generateDate.getDate() - leadDays);
       return generateDate <= today;
@@ -306,13 +269,13 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
 
     const jobAssetsDue = jobAssets.filter(asset => {
       const nextInvoice = new Date(asset.next_invoice_date);
-      const leadDays = asset.invoice_lead_days || 7;
+      const leadDays = asset.invoice_lead_days ?? 7;
       const generateDate = new Date(nextInvoice);
       generateDate.setDate(generateDate.getDate() - leadDays);
       const rentalStart = new Date(asset.rental_start_date);
       const rentalEnd = asset.rental_end_date ? new Date(asset.rental_end_date) : null;
       if (rentalStart > today) return false;
-      if (rentalEnd && rentalEnd < today) return false;
+      if (rentalEnd && asset.rental_end_date < todayStr) return false;
       return generateDate <= today;
     });
 
@@ -328,9 +291,9 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
     const settings = queryOne<any>(
       'SELECT id, invoice_prefix, invoice_next_number, default_tax_rate, default_tax_rate_id, default_payment_terms FROM company_settings LIMIT 1'
     ).data;
-    const prefix = settings?.invoice_prefix || 'INV';
+    const prefix = (settings?.invoice_prefix || 'INV').replace(/-+$/, '');
     let nextNum = settings?.invoice_next_number || 1;
-    const defaultTerms = settings?.default_payment_terms || 30;
+    const defaultTerms = settings?.default_payment_terms ?? 30;
     const defaultTax = settings?.default_tax_rate_id
       ? queryOne<any>('SELECT id, name, rate FROM tax_rates WHERE id = ?', [settings.default_tax_rate_id]).data
       : null;
@@ -338,7 +301,7 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
     const defaultTaxRateId = defaultTax?.id || null;
     const defaultTaxName = defaultTax?.name || null;
 
-    const existingLines = queryAll<any>('SELECT timesheet_id, expense_id FROM invoice_lines').data || [];
+    const existingLines = queryAll<any>("SELECT timesheet_id, expense_id FROM invoice_lines l JOIN invoices i ON i.id=l.invoice_id WHERE i.status!='void'").data || [];
     const invoicedTimesheetIds = new Set(existingLines.filter(l => l.timesheet_id).map(l => l.timesheet_id));
     const invoicedExpenseIds = new Set(existingLines.filter(l => l.expense_id).map(l => l.expense_id));
 
@@ -359,6 +322,10 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
 
     const invoicesCreated: string[] = [];
 
+    const db = getDatabase();
+    const execute = (sql:string,values:unknown[])=>db.prepare(sql).run(...values);
+    const round = (n:number)=>Math.round((n+Number.EPSILON)*100)/100;
+    const generate = db.transaction(()=>{
     for (const jobId of allJobIds) {
       const job = jobDataMap.get(jobId);
       if (!job) continue;
@@ -367,7 +334,7 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
       if (!client) continue;
 
       const invoiceNumber = `${prefix}-${String(nextNum).padStart(5, '0')}`;
-      const paymentTerms = client.payment_terms || defaultTerms;
+      const paymentTerms = client.payment_terms ?? defaultTerms;
       const dueDate = new Date();
       dueDate.setDate(dueDate.getDate() + paymentTerms);
 
@@ -378,7 +345,7 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
         const lineSubtotal = job.recurring_rate;
         const lineTax = lineSubtotal * (defaultTaxRate / 100);
         lineItems.push({
-          description: `Monthly service fee - ${job.name}`,
+          description: `Recurring service fee - ${job.name}`,
           quantity: 1,
           unit: 'month',
           unit_price: job.recurring_rate,
@@ -396,11 +363,8 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
         if (!assetInfo) return;
         
         // Determine billing period based on billing_in_advance flag
-        const periodStart = new Date(asset.next_invoice_date);
-        if (!asset.billing_in_advance) {
-          // Arrears billing: bill for previous period
-          periodStart.setMonth(periodStart.getMonth() - 1);
-        }
+        const periodStart = new Date(asset.billing_in_advance ? asset.next_invoice_date :
+          shiftMonths(asset.next_invoice_date,-interval(asset.billing_frequency)));
         // Advance billing: bill for the current period (use next_invoice_date month as-is)
         const periodStr = periodStart.toLocaleDateString('en-AU', { month: 'short', year: 'numeric' });
 
@@ -422,7 +386,7 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
 
       const timesheets = queryAll<any>('SELECT * FROM timesheets WHERE job_id = ? AND is_billable = 1', [jobId]).data || [];
       timesheets.filter(ts => !invoicedTimesheetIds.has(ts.id)).forEach(ts => {
-        const rate = ts.rate_override || job.hourly_rate || 0;
+        const rate = ts.rate_override ?? job.hourly_rate ?? 0;
         const lineSubtotal = ts.hours * rate;
         const lineTax = lineSubtotal * (defaultTaxRate / 100);
         lineItems.push({
@@ -461,16 +425,15 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
 
       if (lineItems.length === 0) continue;
 
-      const subtotal = lineItems.reduce((sum, line) => {
-        const lineSubtotal = line.quantity * line.unit_price;
-        return sum + lineSubtotal;
-      }, 0);
-      const taxTotal = lineItems.reduce((sum, line) => {
-        const lineSubtotal = line.quantity * line.unit_price;
-        const lineTax = lineSubtotal * ((line.tax_rate || 0) / 100);
-        return sum + lineTax;
-      }, 0);
-      const total = subtotal + taxTotal;
+      let subtotal=0, taxTotal=0;
+      for (const line of lineItems) {
+        const base = round(line.quantity*line.unit_price);
+        const tax = round(base*line.tax_rate/100);
+        line.line_total = round(base+tax);
+        subtotal = round(subtotal+base);
+        taxTotal = round(taxTotal+tax);
+      }
+      const total = round(subtotal+taxTotal);
 
       const invoiceId = uuidv4();
       execute(
@@ -515,23 +478,15 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
       });
 
       if (jobIdsFromRecurring.has(jobId) && job.next_invoice_date) {
-        const nextInvoiceDate = new Date(job.next_invoice_date);
-        nextInvoiceDate.setMonth(nextInvoiceDate.getMonth() + 1);
-        execute('UPDATE jobs SET next_invoice_date = ? WHERE id = ?', [nextInvoiceDate.toISOString().split('T')[0], jobId]);
+        execute('UPDATE jobs SET next_invoice_date = ? WHERE id = ?', [shiftMonths(job.next_invoice_date,1), jobId]);
       }
 
       assetsForJob.forEach(asset => {
-        const nextDate = new Date(asset.next_invoice_date);
-        if (asset.billing_frequency === 'quarterly') {
-          nextDate.setMonth(nextDate.getMonth() + 3);
-        } else if (asset.billing_frequency === 'yearly') {
-          nextDate.setFullYear(nextDate.getFullYear() + 1);
-        } else {
-          nextDate.setMonth(nextDate.getMonth() + 1);
-        }
-        execute('UPDATE job_assets SET next_invoice_date = ? WHERE id = ?', [nextDate.toISOString().split('T')[0], asset.id]);
+        execute('UPDATE job_assets SET next_invoice_date = ? WHERE id = ?', [shiftMonths(asset.next_invoice_date,interval(asset.billing_frequency)),asset.id]);
       });
 
+      logActivity({table:'invoices',action:'created',entityId:invoiceId,entityName:invoiceNumber,userId:req.user!.id,
+        oldValues:null,newValues:{status:'draft',total,job_id:jobId}});
       invoicesCreated.push(invoiceNumber);
       nextNum++;
     }
@@ -539,6 +494,9 @@ router.post('/generate-job-invoices', authMiddleware, async (req: AuthRequest, r
     if (invoicesCreated.length > 0 && settings) {
       execute('UPDATE company_settings SET invoice_next_number = ? WHERE id = ?', [nextNum, settings.id]);
     }
+    });
+    try { generate(); }
+    catch { return void res.status(409).json({error:'No drafts saved. Check the invoice numbering and due jobs.'}); }
 
     res.json({
       message: `Generated ${invoicesCreated.length} draft invoices`,

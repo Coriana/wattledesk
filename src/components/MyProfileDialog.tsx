@@ -48,11 +48,7 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
 
   async function fetchProfile() {
     setLoading(true);
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user!.id)
-      .single();
+    const { data, error } = await supabase.functions.invoke('workspace/profile');
 
     if (error) {
       toast({ title: 'Error', description: 'Failed to load profile', variant: 'destructive' });
@@ -81,19 +77,7 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
   const handleSaveProfile = async () => {
     setSaving(true);
     try {
-      const { error } = await supabase
-        .from('profiles')
-        .update({
-          full_name: formData.full_name || null,
-          phone: formData.phone || null,
-          birthday: formData.birthday || null,
-          address: formData.address || null,
-          emergency_contact_name: formData.emergency_contact_name || null,
-          emergency_contact_phone: formData.emergency_contact_phone || null,
-          avatar_url: formData.avatar_url || null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', user!.id);
+      const { error } = await supabase.functions.invoke('workspace/profile',{body:{profile:formData}});
 
       if (error) throw error;
 
@@ -101,10 +85,10 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
         title: "Success",
         description: "Profile updated successfully",
       });
-    } catch (error: any) {
+    } catch (error) {
       toast({
         title: "Error",
-        description: error.message,
+        description: (error as Error).message,
         variant: "destructive",
       });
     } finally {
@@ -122,10 +106,10 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
       return;
     }
 
-    if (passwordData.newPassword.length < 6) {
+    if (passwordData.newPassword.length < 8) {
       toast({
         title: "Error",
-        description: "Password must be at least 6 characters",
+        description: "Password must be at least 8 characters",
         variant: "destructive",
       });
       return;
@@ -162,10 +146,10 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
         newPassword: '',
         confirmPassword: '',
       });
-    } catch (error: any) {
+    } catch (error) {
       toast({
         title: "Error",
-        description: error.message,
+        description: (error as Error).message,
         variant: "destructive",
       });
     } finally {
@@ -309,7 +293,7 @@ export default function MyProfileDialog({ open, onOpenChange }: MyProfileDialogP
                     value={passwordData.newPassword}
                     onChange={(e) => handlePasswordChange('newPassword', e.target.value)}
                   />
-                  <p className="text-xs text-muted-foreground">Minimum 6 characters</p>
+                  <p className="text-xs text-muted-foreground">Minimum 8 characters</p>
                 </div>
 
                 <div className="grid gap-2">

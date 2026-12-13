@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { usePermissions } from '@/contexts/PermissionContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -51,6 +53,9 @@ interface Role {
 }
 
 export default function Settings() {
+  const [params,setParams] = useSearchParams();
+  const {canWrite} = usePermissions();
+  const writable = canWrite('settings');
   const { toast } = useToast();
   const { refetch: refetchBranding } = useBranding();
   const [saving, setSaving] = useState(false);
@@ -69,7 +74,7 @@ export default function Settings() {
     default_tax_rate_id: null,
     default_billable_time: true,
     default_billable_expenses: false,
-    app_name: 'WorkFlow',
+    app_name: 'Client Flow',
     logo_url: null,
     favicon_url: null,
     currency: 'AUD',
@@ -91,7 +96,7 @@ export default function Settings() {
 
   async function fetchRoles() {
     const { data } = await supabase.from('roles').select('id, name').order('name');
-    setRoles(data || []);
+    setRoles((data || []).filter(role=>role.id!=='role-owner'));
   }
 
   async function fetchSettings() {
@@ -110,13 +115,19 @@ export default function Settings() {
   }
 
   async function handleSave() {
+    if (!settings.name?.trim() || !/[^\s-]/.test(settings.invoice_prefix) || !Number.isInteger(settings.invoice_next_number)
+        || !Number.isInteger(settings.default_payment_terms) || !/^[A-Z]{3}$/.test(settings.currency)) {
+      toast({title:'Check the company name, currency, invoice numbering and payment terms.',variant:'destructive'});
+      return;
+    }
     setSaving(true);
-    const { error } = await supabase.from('company_settings').upsert(settings);
+    const { error } = await supabase.from('company_settings').update(settings).eq('id',settings.id);
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       toast({ title: 'Success', description: 'Settings saved' });
       refetchBranding();
+      fetchTaxRates();
     }
     setSaving(false);
   }
@@ -146,8 +157,7 @@ export default function Settings() {
   }
 
   async function handleSetDefault(id: string) {
-    await supabase.from('trading_names').update({ is_default: false }).eq('is_default', true);
-    const { error } = await supabase.from('trading_names').update({ is_default: true }).eq('id', id);
+    const { error } = await supabase.from('trading_names').update({ is_default: true, is_active:true }).eq('id', id);
     
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
@@ -177,8 +187,8 @@ export default function Settings() {
 
   // Tax Rates handlers
   async function handleAddTaxRate() {
-    if (!newTaxRate.name.trim() || newTaxRate.rate === '') {
-      toast({ title: 'Error', description: 'Name and rate are required', variant: 'destructive' });
+    if (!newTaxRate.name.trim() || newTaxRate.rate === '' || Number(newTaxRate.rate)<0 || Number(newTaxRate.rate)>100) {
+      toast({ title: 'Error', description: 'Enter a name and a rate between 0 and 100%.', variant: 'destructive' });
       return;
     }
 
@@ -200,20 +210,19 @@ export default function Settings() {
       fetchTaxRates();
       // If first tax rate, set as company default
       if (isFirst && data) {
-        setSettings((prev: any) => ({ ...prev, default_tax_rate_id: data.id }));
+        await handleSetDefaultTaxRate(data.id,data.rate);
       }
     }
   }
 
-  async function handleSetDefaultTaxRate(id: string) {
-    await supabase.from('tax_rates').update({ is_default: false }).eq('is_default', true);
-    const { error } = await supabase.from('tax_rates').update({ is_default: true }).eq('id', id);
+  async function handleSetDefaultTaxRate(id: string, rate: number) {
+    const { error } = await supabase.from('company_settings').update({default_tax_rate_id:id}).eq('id',settings.id);
     
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       toast({ title: 'Success', description: 'Default tax rate updated' });
-      setSettings((prev: any) => ({ ...prev, default_tax_rate_id: id }));
+      setSettings(prev=>({ ...prev, default_tax_rate_id:id, default_tax_rate:rate }));
       fetchTaxRates();
     }
   }
@@ -247,19 +256,19 @@ export default function Settings() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="sticky top-14 z-10 flex items-center justify-between border-b bg-canvas py-3 sm:top-16">
         <div>
           <h1 className="text-3xl font-bold">Settings</h1>
           <p className="text-muted-foreground">Configure your business</p>
         </div>
-        <Button onClick={handleSave} disabled={saving}>
+        {writable ? <Button onClick={handleSave} disabled={saving || !settings.id}>
           <Save className="h-4 w-4 mr-2" />
           {saving ? 'Saving...' : 'Save'}
-        </Button>
+        </Button> : <span className="text-muted-foreground">Read only</span>}
       </div>
 
-      <Tabs defaultValue="company">
-        <TabsList>
+      <Tabs value={params.get('tab') || 'company'} onValueChange={tab=>setParams({tab},{replace:true})}>
+        <TabsList className="h-auto max-w-full flex-wrap justify-start">
           <TabsTrigger value="company">Company</TabsTrigger>
           <TabsTrigger value="branding">Branding</TabsTrigger>
           <TabsTrigger value="trading-names">Trading Names</TabsTrigger>
@@ -267,18 +276,19 @@ export default function Settings() {
           <TabsTrigger value="invoicing">Invoicing</TabsTrigger>
         </TabsList>
 
+        <fieldset disabled={!writable} className="min-w-0">
         <TabsContent value="company">
           <Card>
             <CardHeader><CardTitle>Company Information</CardTitle></CardHeader>
             <CardContent className="space-y-4">
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>Company Name</Label>
-                  <Input value={settings.name} onChange={(e) => setSettings({ ...settings, name: e.target.value })} />
+                  <Label htmlFor="company-name">Company Name</Label>
+                  <Input id="company-name" value={settings.name} onChange={(e) => setSettings({ ...settings, name: e.target.value })} />
                 </div>
                 <div className="space-y-2">
-                  <Label>Primary Trading Name</Label>
-                  <Input 
+                  <Label htmlFor="trading-name">Primary Trading Name</Label>
+                  <Input id="trading-name"
                     value={settings.trading_name || ''} 
                     onChange={(e) => setSettings({ ...settings, trading_name: e.target.value })} 
                     placeholder="See Trading Names tab for multiple"
@@ -286,21 +296,21 @@ export default function Settings() {
                 </div>
               </div>
               <div className="space-y-2">
-                <Label>ABN</Label>
-                <Input value={settings.abn || ''} onChange={(e) => setSettings({ ...settings, abn: e.target.value })} />
+                <Label htmlFor="abn">ABN</Label>
+                <Input id="abn" value={settings.abn || ''} onChange={(e) => setSettings({ ...settings, abn: e.target.value })} />
               </div>
               <div className="space-y-2">
-                <Label>Address</Label>
-                <Input value={settings.address || ''} onChange={(e) => setSettings({ ...settings, address: e.target.value })} />
+                <Label htmlFor="address">Address</Label>
+                <Input id="address" value={settings.address || ''} onChange={(e) => setSettings({ ...settings, address: e.target.value })} />
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>Email</Label>
-                  <Input type="email" value={settings.email || ''} onChange={(e) => setSettings({ ...settings, email: e.target.value })} />
+                  <Label htmlFor="email">Email</Label>
+                  <Input id="email" type="email" value={settings.email || ''} onChange={(e) => setSettings({ ...settings, email: e.target.value })} />
                 </div>
                 <div className="space-y-2">
-                  <Label>Phone</Label>
-                  <Input value={settings.phone || ''} onChange={(e) => setSettings({ ...settings, phone: e.target.value })} />
+                  <Label htmlFor="phone">Phone</Label>
+                  <Input id="phone" type="tel" value={settings.phone || ''} onChange={(e) => setSettings({ ...settings, phone: e.target.value })} />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-4">
@@ -328,7 +338,7 @@ export default function Settings() {
                       }
                     }}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-label="Currency">
                       <SelectValue placeholder="Select currency" />
                     </SelectTrigger>
                     <SelectContent>
@@ -368,7 +378,7 @@ export default function Settings() {
                     value={settings.default_role_id || ''}
                     onValueChange={(value) => setSettings({ ...settings, default_role_id: value || null })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-label="Default role for new users">
                       <SelectValue placeholder="Select default role" />
                     </SelectTrigger>
                     <SelectContent>
@@ -403,7 +413,7 @@ export default function Settings() {
                 <Input 
                   value={settings.app_name || ''} 
                   onChange={(e) => setSettings({ ...settings, app_name: e.target.value })}
-                  placeholder="WorkFlow"
+                  aria-label="App name" placeholder="Client Flow"
                 />
                 <p className="text-sm text-muted-foreground">
                   Displayed in the sidebar header and browser tab
@@ -511,10 +521,10 @@ export default function Settings() {
                   <p className="text-sm text-muted-foreground py-4 text-center">No tax rates added yet. Add at least one tax rate to use on invoices.</p>
                 ) : (
                   taxRates.map((tr) => (
-                    <div key={tr.id} className="flex items-center justify-between p-3 border rounded-lg">
+                    <div key={tr.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
                       <div className="flex items-center gap-3">
-                        <Switch 
-                          checked={tr.is_active} 
+                        <Switch aria-label={`Enable ${tr.name}`}
+                          checked={!!tr.is_active} disabled={!!tr.is_default}
                           onCheckedChange={() => handleToggleTaxRateActive(tr.id, tr.is_active)}
                         />
                         <div>
@@ -534,12 +544,12 @@ export default function Settings() {
                       </div>
                       <div className="flex items-center gap-2">
                         {!tr.is_default && (
-                          <Button variant="ghost" size="sm" onClick={() => handleSetDefaultTaxRate(tr.id)}>
+                          <Button variant="ghost" size="sm" disabled={!tr.is_active} onClick={() => handleSetDefaultTaxRate(tr.id,tr.rate)}>
                             Set as Default
                           </Button>
                         )}
                         {!tr.is_default && (
-                          <Button variant="ghost" size="sm" onClick={() => handleDeleteTaxRate(tr.id)}>
+                          <Button aria-label={`Delete ${tr.name}`} variant="ghost" size="sm" onClick={() => handleDeleteTaxRate(tr.id)}>
                             <Trash2 className="h-4 w-4 text-destructive" />
                           </Button>
                         )}
@@ -558,26 +568,26 @@ export default function Settings() {
             <CardContent className="space-y-4">
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>Invoice Prefix</Label>
-                  <Input value={settings.invoice_prefix} onChange={(e) => setSettings({ ...settings, invoice_prefix: e.target.value })} />
+                  <Label htmlFor="prefix">Invoice Prefix</Label>
+                  <Input id="prefix" value={settings.invoice_prefix} onChange={(e) => setSettings({ ...settings, invoice_prefix: e.target.value })} />
                 </div>
                 <div className="space-y-2">
-                  <Label>Next Invoice Number</Label>
-                  <Input type="number" value={settings.invoice_next_number} onChange={(e) => setSettings({ ...settings, invoice_next_number: parseInt(e.target.value) || 1 })} />
+                  <Label htmlFor="next-number">Next Invoice Number</Label>
+                  <Input id="next-number" type="number" min="1" value={settings.invoice_next_number} onChange={(e) => setSettings({ ...settings, invoice_next_number: Math.max(1,Number(e.target.value)) })} />
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label>Default Payment Terms (days)</Label>
-                  <Input type="number" value={settings.default_payment_terms} onChange={(e) => setSettings({ ...settings, default_payment_terms: parseInt(e.target.value) || 30 })} />
+                  <Label htmlFor="payment-terms">Default Payment Terms (days)</Label>
+                  <Input id="payment-terms" type="number" min="0" value={settings.default_payment_terms} onChange={(e) => setSettings({ ...settings, default_payment_terms: Math.max(0,Number(e.target.value)) })} />
                 </div>
                 <div className="space-y-2">
                   <Label>Default Tax Rate</Label>
                   <Select
                     value={settings.default_tax_rate_id || ''}
-                    onValueChange={(value) => setSettings({ ...settings, default_tax_rate_id: value || null })}
+                    onValueChange={(value) => setSettings({ ...settings, default_tax_rate_id: value || null,default_tax_rate:taxRates.find(t=>t.id===value)?.rate ?? settings.default_tax_rate })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-label="Default tax rate">
                       <SelectValue placeholder="Select default tax rate" />
                     </SelectTrigger>
                     <SelectContent>
@@ -591,11 +601,11 @@ export default function Settings() {
                 </div>
               </div>
               <div className="space-y-2">
-                <Label>Default Hourly Rate ($)</Label>
+                <Label htmlFor="hourly-rate">Default Hourly Rate ({settings.currency})</Label>
                 <p className="text-sm text-muted-foreground">Applied to new jobs automatically</p>
-                <Input 
-                  type="number" 
-                  step="0.01" 
+                <Input id="hourly-rate"
+                  type="number"
+                  step="0.01"
                   value={settings.default_hourly_rate || ''} 
                   onChange={(e) => setSettings({ ...settings, default_hourly_rate: parseFloat(e.target.value) || 0 })} 
                   placeholder="0.00"
@@ -604,7 +614,7 @@ export default function Settings() {
               <div className="flex items-center gap-3 pt-2">
                 <Switch
                   id="default_billing_in_advance"
-                  checked={settings.default_billing_in_advance || false}
+                  checked={!!settings.default_billing_in_advance}
                   onCheckedChange={(checked) => setSettings({ ...settings, default_billing_in_advance: checked })}
                 />
                 <div>
@@ -616,6 +626,7 @@ export default function Settings() {
           </Card>
         </TabsContent>
 
+        </fieldset>
       </Tabs>
     </div>
   );

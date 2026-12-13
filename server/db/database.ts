@@ -40,6 +40,38 @@ export function initializeDatabase(): void {
 }
 
 function runMigrations(database: Database.Database): void {
+  const statementFields = database.pragma('table_info(bank_transactions)') as {name:string}[];
+  if (!statementFields.some(field=>field.name==='balance_effect')) {
+    database.exec('ALTER TABLE bank_transactions ADD COLUMN balance_effect REAL DEFAULT 0');
+  }
+  const expenseFields = database.pragma('table_info(expenses)') as {name:string}[];
+  if (!expenseFields.some(field=>field.name==='purchase_id')) {
+    // The previous purchase dialog copied these fields into a non-billable expense.
+    // Only link exact one-to-one matches; the category alone is user editable.
+    database.transaction(() => {
+      database.exec(`
+        ALTER TABLE expenses ADD COLUMN purchase_id TEXT REFERENCES purchases(id);
+        WITH matches AS (
+          SELECT e.id AS expense_id, a.purchase_id,
+            count(*) OVER (PARTITION BY e.id) AS allocations,
+            count(*) OVER (PARTITION BY a.id) AS expenses
+          FROM expenses e
+          JOIN purchase_allocations a ON a.job_id=e.job_id AND a.amount=e.amount
+          JOIN purchases p ON p.id=a.purchase_id AND p.date=e.date AND p.description=e.description
+          WHERE a.allocation_type='job_expense' AND e.category='Purchase' AND e.is_billable=0
+            AND p.vendor_id IS e.vendor_id AND p.created_by IS e.user_id AND p.receipt_url IS e.receipt_url
+        )
+        UPDATE expenses SET purchase_id=m.purchase_id FROM matches m
+        WHERE expenses.id=m.expense_id AND m.allocations=1 AND m.expenses=1;
+      `);
+    })();
+  }
+  for (const table of ['payments','purchases']) {
+    const fields = database.pragma(`table_info(${table})`) as {name:string}[];
+    if (!fields.some(field => field.name === 'bank_account_id')) {
+      database.exec(`ALTER TABLE ${table} ADD COLUMN bank_account_id TEXT REFERENCES bank_accounts(id)`);
+    }
+  }
   // Migration: Add source and api_key_id columns to activity_log
   try {
     const activityColumns = database.pragma('table_info(activity_log)') as Array<{ name: string }>;
@@ -73,7 +105,7 @@ function runMigrations(database: Database.Database): void {
 
   // Migration: Update existing job_assets to bill in advance (one-time fix)
   try {
-    const result = database.prepare("UPDATE job_assets SET billing_in_advance = 1 WHERE billing_in_advance = 0 OR billing_in_advance IS NULL").run();
+    const result = database.prepare("UPDATE job_assets SET billing_in_advance = 1 WHERE billing_in_advance IS NULL").run();
     if (result.changes > 0) {
       console.log(`Migration: Updated ${result.changes} job_assets to billing_in_advance = 1`);
     }
@@ -96,7 +128,7 @@ function runMigrations(database: Database.Database): void {
 
   // Migration: Update existing company_settings to bill in advance (one-time fix)
   try {
-    const result = database.prepare("UPDATE company_settings SET default_billing_in_advance = 1 WHERE default_billing_in_advance = 0 OR default_billing_in_advance IS NULL").run();
+    const result = database.prepare("UPDATE company_settings SET default_billing_in_advance = 1 WHERE default_billing_in_advance IS NULL").run();
     if (result.changes > 0) {
       console.log(`Migration: Updated company_settings to default_billing_in_advance = 1`);
     }

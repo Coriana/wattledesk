@@ -1,11 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { supabase } from '@/integrations/supabase/client';
-import { format, startOfYear, endOfYear } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
 import { Link } from 'react-router-dom';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 
@@ -21,14 +22,10 @@ interface ClientRevenue {
 export default function RevenueByClientReport() {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<ClientRevenue[]>([]);
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(endOfYear(new Date()), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
+  const { formatCurrency } = useBranding();
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
-  };
-
-  const fetchReport = async () => {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
     
     const { data: invoices, error } = await supabase
@@ -36,7 +33,7 @@ export default function RevenueByClientReport() {
       .select('id, total, amount_paid, status, issue_date, client_id, clients(id, name)')
       .gte('issue_date', startDate)
       .lte('issue_date', endDate)
-      .not('status', 'in', '("void","draft")');
+      .in('status',['sent','overdue','partially_paid','paid','written_off']);
 
     if (error) {
       console.error('Error fetching invoices:', error);
@@ -48,7 +45,7 @@ export default function RevenueByClientReport() {
 
     invoices?.forEach(inv => {
       const clientId = inv.client_id;
-      const clientName = (inv.clients as any)?.name || 'Unknown';
+      const clientName = inv.clients?.name || 'Unknown';
       
       if (!clientMap.has(clientId)) {
         clientMap.set(clientId, {
@@ -65,17 +62,17 @@ export default function RevenueByClientReport() {
       entry.invoice_count++;
       entry.total_revenue += Number(inv.total) || 0;
       entry.paid_amount += Number(inv.amount_paid) || 0;
-      entry.outstanding += (Number(inv.total) || 0) - (Number(inv.amount_paid) || 0);
+      if (['sent','overdue','partially_paid'].includes(inv.status)) entry.outstanding += Math.max(0,inv.total-inv.amount_paid);
     });
 
     const sorted = Array.from(clientMap.values()).sort((a, b) => b.total_revenue - a.total_revenue);
     setData(sorted);
     setLoading(false);
-  };
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const totalRevenue = data.reduce((sum, c) => sum + c.total_revenue, 0);
   const chartData = data.slice(0, 10).map(c => ({
@@ -94,12 +91,12 @@ export default function RevenueByClientReport() {
         <CardContent>
           <div className="flex gap-4 items-end flex-wrap">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start" type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end" type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
             </div>
             <Button onClick={fetchReport}>Generate Report</Button>
           </div>

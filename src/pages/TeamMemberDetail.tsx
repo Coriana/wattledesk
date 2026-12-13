@@ -40,11 +40,13 @@ interface Role {
   name: string;
 }
 
+import { useWorkspace } from '@/hooks/useWorkspace';
+
 const TeamMemberDetail = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { canWrite, role } = usePermissions();
+  const { canWrite, isOwner } = usePermissions();
   const { toast } = useToast();
   
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -53,7 +55,7 @@ const TeamMemberDetail = () => {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [apiKeys, setApiKeys] = useState<any[]>([]);
 
-  const isOwner = role?.name === 'owner';
+  const {back} = useWorkspace(profile?.full_name || profile?.email);
   const canManageTeam = canWrite('team');
   const isSelf = user?.id === id;
 
@@ -84,7 +86,7 @@ const TeamMemberDetail = () => {
       }
 
       // Fetch API keys if owner or self
-      if (isOwner || isSelf) {
+      if (isOwner) {
         const { data: keysData } = await supabase
           .from('api_keys')
           .select('id, name, key_prefix, is_active, last_used_at, created_at, expires_at')
@@ -147,7 +149,7 @@ const TeamMemberDetail = () => {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
-          <Button variant="ghost" size="icon" onClick={() => navigate('/team')}>
+          <Button aria-label="Back to team" variant="ghost" size="icon" onClick={() => navigate(back)}>
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="flex items-center gap-4">
@@ -178,7 +180,7 @@ const TeamMemberDetail = () => {
             </div>
           </div>
         </div>
-        {(canManageTeam || isSelf) && (
+        {canManageTeam && (isSelf || memberRole?.id!=='role-owner') && (
           <Button onClick={() => setEditDialogOpen(true)}>
             <Edit className="mr-2 h-4 w-4" /> Edit Profile
           </Button>
@@ -191,7 +193,7 @@ const TeamMemberDetail = () => {
           <TabsTrigger value="details">Details</TabsTrigger>
           <TabsTrigger value="activity">Activity</TabsTrigger>
           <TabsTrigger value="history">History</TabsTrigger>
-          {(isOwner || isSelf) && <TabsTrigger value="api-keys">API Keys</TabsTrigger>}
+          {isOwner && <TabsTrigger value="api-keys">API Keys</TabsTrigger>}
         </TabsList>
 
         <TabsContent value="overview" className="space-y-4">
@@ -330,7 +332,7 @@ const TeamMemberDetail = () => {
           <TeamMemberHistory profileId={id!} />
         </TabsContent>
 
-        {(isOwner || isSelf) && (
+          {isOwner && (
           <TabsContent value="api-keys" className="space-y-4">
             <Card>
               <CardHeader>

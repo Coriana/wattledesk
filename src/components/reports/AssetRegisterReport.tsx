@@ -1,13 +1,14 @@
 import { useState, useEffect } from 'react';
+import { format, differenceInYears, differenceInMonths } from 'date-fns';
+import { Link } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
+import { useReportRange } from '@/hooks/useReportRange';
+import { useBranding } from '@/contexts/BrandingContext';
 import { supabase } from '@/integrations/supabase/client';
-import { format, differenceInYears, differenceInMonths } from 'date-fns';
-import { Link } from 'react-router-dom';
 
 interface Asset {
   id: string;
@@ -30,13 +31,10 @@ interface Asset {
 
 export default function AssetRegisterReport() {
   const [loading, setLoading] = useState(true);
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [typeFilter, setTypeFilter] = useState('all');
+  const [allAssets, setAssets] = useState<Asset[]>([]);
+  const { statusFilter, setStatusFilter, typeFilter, setTypeFilter } = useReportRange();
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
-  };
+  const { formatCurrency } = useBranding();
 
   const getStatusBadge = (status: string) => {
     const variants: Record<string, 'default' | 'secondary' | 'destructive'> = {
@@ -50,18 +48,10 @@ export default function AssetRegisterReport() {
   const fetchReport = async () => {
     setLoading(true);
     
-    let query = supabase
+    const { data, error } = await supabase
       .from('assets')
       .select('*, assigned_client:assigned_client_id(id, name)')
       .order('asset_tag');
-
-    type AssetStatus = 'in_service' | 'spare' | 'retired';
-
-    if (statusFilter !== 'all') {
-      query = query.eq('status', statusFilter as AssetStatus);
-    }
-
-    const { data, error } = await query;
 
     if (error) {
       console.error('Error fetching assets:', error);
@@ -83,7 +73,7 @@ export default function AssetRegisterReport() {
         purchase_cost: asset.purchase_cost ? Number(asset.purchase_cost) : null,
         warranty_end: asset.warranty_end,
         location: asset.location,
-        assigned_client_name: (asset.assigned_client as any)?.name || null,
+        assigned_client_name: asset.assigned_client?.name || null,
         assigned_client_id: asset.assigned_client_id,
         is_rental: asset.is_rental || false,
         monthly_rate: asset.monthly_rate ? Number(asset.monthly_rate) : null,
@@ -92,20 +82,18 @@ export default function AssetRegisterReport() {
       };
     }) || [];
 
-    let filtered = mapped;
-    if (typeFilter !== 'all') {
-      filtered = mapped.filter(a => (a.asset_type || 'Uncategorized') === typeFilter);
-    }
-
-    setAssets(filtered);
+    setAssets(mapped);
     setLoading(false);
   };
 
   useEffect(() => {
     fetchReport();
-  }, [statusFilter, typeFilter]);
+  }, []);
 
-  const assetTypes = [...new Set(assets.map(a => a.asset_type || 'Uncategorized'))].sort();
+  const assetTypes = [...new Set(allAssets.map(a => a.asset_type || 'Uncategorized'))].sort();
+  const assets = allAssets.filter(a =>
+    (statusFilter === 'all' || a.status === statusFilter) &&
+    (typeFilter === 'all' || (a.asset_type || 'Uncategorized') === typeFilter));
   
   const totals = {
     count: assets.length,
@@ -137,7 +125,7 @@ export default function AssetRegisterReport() {
             <div className="space-y-2">
               <Label>Status</Label>
               <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger className="w-[150px]">
+                <SelectTrigger aria-label="Status" className="w-[150px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -151,7 +139,7 @@ export default function AssetRegisterReport() {
             <div className="space-y-2">
               <Label>Type</Label>
               <Select value={typeFilter} onValueChange={setTypeFilter}>
-                <SelectTrigger className="w-[150px]">
+                <SelectTrigger aria-label="Type" className="w-[150px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

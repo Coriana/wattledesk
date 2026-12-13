@@ -2,8 +2,8 @@ import { Router, Response } from 'express';
 import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { join, extname, dirname } from 'path';
-import { existsSync, mkdirSync, unlinkSync, readFileSync, writeFileSync } from 'fs';
-import { authMiddleware, AuthRequest } from '../middleware/auth.js';
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { authMiddleware, fileReader, getUserPermission, requirePermission, type AuthRequest } from '../middleware/auth.js';
 
 const router = Router();
 
@@ -22,21 +22,19 @@ for (const bucket of buckets) {
 // Configure multer for file uploads - use memory storage to handle custom paths
 const memoryStorage = multer.memoryStorage();
 
-// Also keep disk storage for simple uploads
-const diskStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const bucket = req.params.bucket;
-    if (!buckets.includes(bucket)) {
-      cb(new Error('Invalid bucket'), '');
-      return;
-    }
-    cb(null, join(UPLOAD_DIR, bucket));
-  },
-  filename: (req, file, cb) => {
-    const uniqueName = `${uuidv4()}${extname(file.originalname)}`;
-    cb(null, uniqueName);
-  }
-});
+function validPath(path: string) {
+  return typeof path==='string' && !path.includes('\\') && !path.includes('\0')
+    && path.split('/').every(part=>part && part!=='.' && part!=='..');
+}
+
+function fileResource(bucket:string, path:string) {
+  if (bucket==='branding') return 'settings';
+  if (bucket==='kb-files') return 'kb';
+  if (bucket==='documents' || path.startsWith('assets/')) return 'assets';
+  if (path.startsWith('receipts/')) return 'purchases';
+  if (path.startsWith('items/')) return 'inventory';
+  return 'settings';
+}
 
 const upload = multer({
   storage: memoryStorage,
@@ -65,8 +63,8 @@ const upload = multer({
 });
 
 // Upload file to bucket
-router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest, res: Response) => {
-  const { bucket } = req.params;
+router.post('/:bucket', authMiddleware, upload.single('file'), async (req: AuthRequest, res: Response) => {
+  const bucket = String(req.params.bucket);
   
   if (!buckets.includes(bucket)) {
     res.status(400).json({ error: 'Invalid bucket' });
@@ -83,6 +81,8 @@ router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest
   if (!filePath) {
     filePath = `${uuidv4()}${extname(req.file.originalname)}`;
   }
+  if (!validPath(filePath)) return void res.status(400).json({error:'Invalid file path.'});
+  if (await getUserPermission(req.user!.id,fileResource(bucket,filePath))!=='write') return void res.sendStatus(403);
 
   // Ensure the directory exists
   const fullDir = join(UPLOAD_DIR, bucket, dirname(filePath));
@@ -106,8 +106,7 @@ router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest
   });
 });
 
-// Get file from bucket (simple filename)
-router.get('/:bucket/:filename', (req, res) => {
+router.get('/:bucket/:filename', async (req, res) => {
   const { bucket, filename } = req.params;
   
   if (!buckets.includes(bucket)) {
@@ -115,30 +114,42 @@ router.get('/:bucket/:filename', (req, res) => {
     return;
   }
 
-  // Decode the filename in case it was URL encoded
-  const decodedFilename = decodeURIComponent(filename);
-  const filePath = join(UPLOAD_DIR, bucket, decodedFilename);
-  
-  if (!existsSync(filePath)) {
+  // Express decodes each route parameter, including encoded subdirectories.
+  if (!validPath(filename)) return void res.sendStatus(400);
+  const branding = bucket === 'branding' || (bucket === 'images' && filename.startsWith('branding/'));
+  if (!branding) {
+    const user = fileReader(req);
+    if (!user) return void res.sendStatus(401);
+    if (await getUserPermission(user, fileResource(bucket, filename)) === 'none') return void res.sendStatus(403);
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+  const filePath = join(UPLOAD_DIR, bucket, filename);
+
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
     res.status(404).json({ error: 'File not found' });
     return;
   }
 
+  res.setHeader('X-Content-Type-Options','nosniff');
+  if (extname(filename).toLowerCase() !== '.pdf') {
+    res.setHeader('Content-Security-Policy',"sandbox; default-src 'none'; style-src 'unsafe-inline'");
+  }
   res.sendFile(filePath);
 });
 
 // Delete file from bucket
-router.delete('/:bucket/:filename', authMiddleware, (req: AuthRequest, res: Response) => {
-  const { bucket, filename } = req.params;
+router.delete('/:bucket/:filename', authMiddleware, async (req: AuthRequest, res: Response) => {
+  const bucket = String(req.params.bucket);
+  const filename = String(req.params.filename);
   
   if (!buckets.includes(bucket)) {
     res.status(400).json({ error: 'Invalid bucket' });
     return;
   }
 
-  // Decode the filename in case it was URL encoded
-  const decodedFilename = decodeURIComponent(filename);
-  const filePath = join(UPLOAD_DIR, bucket, decodedFilename);
+  if (!validPath(filename)) return void res.sendStatus(400);
+  if (await getUserPermission(req.user!.id,fileResource(bucket,filename))!=='write') return void res.sendStatus(403);
+  const filePath = join(UPLOAD_DIR, bucket, filename);
   
   if (!existsSync(filePath)) {
     // File doesn't exist, but that's fine for delete
@@ -155,15 +166,14 @@ router.delete('/:bucket/:filename', authMiddleware, (req: AuthRequest, res: Resp
 });
 
 // List files in bucket
-router.get('/:bucket', authMiddleware, (req: AuthRequest, res: Response) => {
-  const { bucket } = req.params;
+router.get('/:bucket', authMiddleware, requirePermission('settings','read'), (req: AuthRequest, res: Response) => {
+  const bucket = String(req.params.bucket);
   
   if (!buckets.includes(bucket)) {
     res.status(400).json({ error: 'Invalid bucket' });
     return;
   }
 
-  const { readdirSync, statSync } = require('fs');
   const bucketPath = join(UPLOAD_DIR, bucket);
   
   try {

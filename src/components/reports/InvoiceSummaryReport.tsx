@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
@@ -7,7 +7,10 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { supabase } from '@/integrations/supabase/client';
-import { format, startOfYear, endOfYear } from 'date-fns';
+import { format } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
+import { dayKey } from '@/lib/formatting';
 import { Link } from 'react-router-dom';
 
 interface Invoice {
@@ -24,14 +27,12 @@ interface Invoice {
 
 export default function InvoiceSummaryReport() {
   const [loading, setLoading] = useState(true);
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(endOfYear(new Date()), 'yyyy-MM-dd'));
-  const [statusFilter, setStatusFilter] = useState('all');
+  const [allInvoices, setInvoices] = useState<Invoice[]>([]);
+  const { startDate,endDate,setStartDate,setEndDate,statusFilter,setStatusFilter } = useReportRange();
+  const invoices = allInvoices.filter(i=>statusFilter==='all' || i.status===statusFilter);
 
-  const formatCurrency = (amount: number) => {
-    return new Intl.NumberFormat('en-AU', { style: 'currency', currency: 'AUD' }).format(amount);
-  };
+  const { formatCurrency } = useBranding();
+  const balance = (i:{status:string;total:number;amount_paid:number})=>['sent','partially_paid','overdue'].includes(i.status)?Math.max(0,i.total-i.amount_paid):0;
 
   const getStatusBadge = (status: string) => {
     const variants: Record<string, 'default' | 'secondary' | 'destructive' | 'outline'> = {
@@ -46,21 +47,15 @@ export default function InvoiceSummaryReport() {
     return <Badge variant={variants[status] || 'secondary'}>{status.replace('_', ' ')}</Badge>;
   };
 
-  const fetchReport = async () => {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
     
-    let query = supabase
+    const query = supabase
       .from('invoices')
       .select('id, invoice_number, issue_date, due_date, status, total, amount_paid, client_id, clients(id, name)')
       .gte('issue_date', startDate)
       .lte('issue_date', endDate)
       .order('issue_date', { ascending: false });
-
-    type InvoiceStatus = 'draft' | 'sent' | 'partially_paid' | 'paid' | 'overdue' | 'void' | 'written_off';
-    
-    if (statusFilter !== 'all') {
-      query = query.eq('status', statusFilter as InvoiceStatus);
-    }
 
     const { data, error } = await query;
 
@@ -75,25 +70,25 @@ export default function InvoiceSummaryReport() {
       invoice_number: inv.invoice_number,
       issue_date: inv.issue_date,
       due_date: inv.due_date,
-      status: inv.status,
+      status: ['sent','partially_paid'].includes(inv.status) && inv.due_date<dayKey() ? 'overdue' : inv.status,
       total: Number(inv.total) || 0,
       amount_paid: Number(inv.amount_paid) || 0,
-      client_name: (inv.clients as any)?.name || 'Unknown',
+      client_name: inv.clients?.name || 'Unknown',
       client_id: inv.client_id,
     })) || [];
 
     setInvoices(mapped);
     setLoading(false);
-  };
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const summary = {
-    total: invoices.reduce((s, i) => s + i.total, 0),
+    total: invoices.filter(i=>!['draft','void'].includes(i.status)).reduce((s, i) => s + i.total, 0),
     paid: invoices.reduce((s, i) => s + i.amount_paid, 0),
-    outstanding: invoices.reduce((s, i) => s + (i.total - i.amount_paid), 0),
+    outstanding: invoices.reduce((s, i) => s + balance(i), 0),
     count: invoices.length,
   };
 
@@ -108,17 +103,17 @@ export default function InvoiceSummaryReport() {
         <CardContent>
           <div className="flex gap-4 items-end flex-wrap">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start" type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end" type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
             </div>
             <div className="space-y-2">
               <Label>Status</Label>
               <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger className="w-[150px]">
+                <SelectTrigger aria-label="Status" className="w-[150px]">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -209,7 +204,7 @@ export default function InvoiceSummaryReport() {
                   <TableCell>{getStatusBadge(inv.status)}</TableCell>
                   <TableCell className="text-right">{formatCurrency(inv.total)}</TableCell>
                   <TableCell className="text-right text-green-600">{formatCurrency(inv.amount_paid)}</TableCell>
-                  <TableCell className="text-right text-amber-600">{formatCurrency(inv.total - inv.amount_paid)}</TableCell>
+                  <TableCell className="text-right text-warning">{formatCurrency(balance(inv))}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

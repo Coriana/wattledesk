@@ -35,7 +35,10 @@ interface ClientContactsProps {
   clientId: string;
 }
 
+import { usePermissions } from '@/contexts/PermissionContext';
+
 export default function ClientContacts({ clientId }: ClientContactsProps) {
+  const {canWrite} = usePermissions();
   const { toast } = useToast();
   const { user } = useAuth();
   const [contacts, setContacts] = useState<Contact[]>([]);
@@ -197,7 +200,7 @@ export default function ClientContacts({ clientId }: ClientContactsProps) {
   return (
     <div className="space-y-4">
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between">
           <CardTitle className="flex items-center gap-2">
             <User className="h-5 w-5" />
             Contacts ({contacts.length})
@@ -207,10 +210,10 @@ export default function ClientContacts({ clientId }: ClientContactsProps) {
               <History className="h-4 w-4 mr-2" />
               {showHistory ? 'Hide History' : 'Show History'}
             </Button>
-            <Button size="sm" onClick={() => setShowAddForm(!showAddForm)}>
+            {canWrite('clients') && <Button size="sm" onClick={() => setShowAddForm(!showAddForm)}>
               <Plus className="h-4 w-4 mr-2" />
               Add Contact
-            </Button>
+            </Button>}
           </div>
         </CardHeader>
         <CardContent>
@@ -298,7 +301,7 @@ export default function ClientContacts({ clientId }: ClientContactsProps) {
                       <div className="flex items-center gap-2">
                         <span className="font-medium">{contact.name}</span>
                         {contact.title && <span className="text-muted-foreground">· {contact.title}</span>}
-                        {contact.is_primary && (
+                        {!!contact.is_primary && (
                           <Badge variant="secondary" className="gap-1">
                             <Star className="h-3 w-3" />
                             Primary
@@ -311,7 +314,7 @@ export default function ClientContacts({ clientId }: ClientContactsProps) {
                       </div>
                     </div>
                   )}
-                  <div className="flex items-center gap-1">
+                  {canWrite('clients') && <div className="flex items-center gap-1">
                     {editingId === contact.id ? (
                       <>
                         <Button variant="ghost" size="sm" onClick={() => handleUpdateContact(contact)}>
@@ -324,19 +327,19 @@ export default function ClientContacts({ clientId }: ClientContactsProps) {
                     ) : (
                       <>
                         {!contact.is_primary && (
-                          <Button variant="ghost" size="sm" onClick={() => handleSetPrimary(contact.id)}>
+                          <Button aria-label="Make primary" variant="ghost" size="sm" onClick={() => handleSetPrimary(contact.id)}>
                             <Star className="h-4 w-4" />
                           </Button>
                         )}
-                        <Button variant="ghost" size="sm" onClick={() => setEditingId(contact.id)}>
+                        <Button aria-label="Edit contact" variant="ghost" size="sm" onClick={() => setEditingId(contact.id)}>
                           <Pencil className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" onClick={() => handleDeleteContact(contact)}>
+                        <Button aria-label="Delete contact" variant="ghost" size="sm" onClick={() => handleDeleteContact(contact)}>
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
                       </>
                     )}
-                  </div>
+                  </div>}
                 </div>
               ))}
             </div>

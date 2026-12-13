@@ -18,7 +18,7 @@ interface BrandingContextType {
 }
 
 const defaultBranding: BrandingSettings = {
-  appName: 'WorkFlow',
+  appName: 'Client Flow',
   logoUrl: null,
   faviconUrl: null,
   companyName: 'My Company',
@@ -65,7 +65,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         setBranding({
-          appName: data.app_name || 'WorkFlow',
+          appName: data.app_name || 'Client Flow',
           logoUrl: data.logo_url,
           faviconUrl: data.favicon_url,
           companyName: data.name || 'My Company',

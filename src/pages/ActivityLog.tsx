@@ -8,7 +8,7 @@ import { format, formatDistanceToNow, startOfDay, subDays, isToday, isYesterday 
 import { 
   Users, Briefcase, FileText, DollarSign, AlertCircle, 
   Package, Box, Clock, Receipt, Building2, History,
-  Plus, Pencil, Trash2, ShieldAlert, Globe, Monitor, Key,
+  Plus, Pencil, Trash2, Globe, Monitor, Key,
   BookOpen, Settings, FileSpreadsheet
 } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -71,21 +71,11 @@ const DATE_RANGES = [
 ];
 
 export default function ActivityLog() {
-  const { canRead, loading: permissionsLoading } = usePermissions();
+  const { canRead, isOwner } = usePermissions();
   const [entries, setEntries] = useState<ActivityLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [entityTypeFilter, setEntityTypeFilter] = useState("all");
 
-  // Check permission for activity_log
-  if (!permissionsLoading && !canRead('reports')) {
-    return (
-      <div className="flex flex-col items-center justify-center py-16">
-        <ShieldAlert className="h-16 w-16 text-muted-foreground mb-4" />
-        <h2 className="text-xl font-semibold mb-2">Access Denied</h2>
-        <p className="text-muted-foreground">You don't have permission to view the activity log.</p>
-      </div>
-    );
-  }
   const [actionFilter, setActionFilter] = useState("all");
   const [sourceFilter, setSourceFilter] = useState("all");
   const [dateRange, setDateRange] = useState("7");
@@ -125,7 +115,7 @@ export default function ActivityLog() {
       const userIds = [...new Set((data || []).map(e => e.user_id).filter(Boolean))];
       let userMap: Record<string, { full_name: string | null; email: string | null }> = {};
       
-      if (userIds.length > 0) {
+      if (canRead('team') && userIds.length > 0) {
         const { data: profiles } = await supabase
           .from("profiles")
           .select("id, full_name, email")
@@ -141,7 +131,7 @@ export default function ActivityLog() {
       const apiKeyIds = [...new Set((data || []).map(e => e.api_key_id).filter(Boolean))];
       let apiKeyMap: Record<string, { name: string; key_prefix: string }> = {};
       
-      if (apiKeyIds.length > 0) {
+      if (isOwner && apiKeyIds.length > 0) {
         const { data: apiKeys } = await supabase
           .from("api_keys")
           .select("id, name, key_prefix")
@@ -218,6 +208,12 @@ export default function ActivityLog() {
       items: `/inventory/${entityId}`,
       vendors: `/vendors/${entityId}`,
       kb_articles: `/knowledge-base/${entityId}`,
+      profiles: `/team/${entityId}`,
+      locations: `/locations/${entityId}`,
+      company_settings: '/settings',
+      bank_accounts: `/banking/${entityId}`,
+      payments: '/payments',
+      purchases: '/payments?tab=sent',
     };
     return routes[entityType] || null;
   };
@@ -270,7 +266,7 @@ export default function ActivityLog() {
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold tracking-tight">Activity Log</h1>
-        <p className="text-muted-foreground">Track all changes across your business</p>
+        <p className="text-muted-foreground">Review the latest 200 changes in the selected period.</p>
       </div>
 
       <Card>
@@ -281,7 +277,7 @@ export default function ActivityLog() {
         <CardContent>
           <div className="flex flex-wrap gap-4">
             <Select value={entityTypeFilter} onValueChange={setEntityTypeFilter}>
-              <SelectTrigger className="w-[180px]">
+              <SelectTrigger aria-label="Entity type" className="w-[180px]">
                 <SelectValue placeholder="Entity Type" />
               </SelectTrigger>
               <SelectContent>
@@ -292,7 +288,7 @@ export default function ActivityLog() {
             </Select>
 
             <Select value={actionFilter} onValueChange={setActionFilter}>
-              <SelectTrigger className="w-[150px]">
+              <SelectTrigger aria-label="Action" className="w-[150px]">
                 <SelectValue placeholder="Action" />
               </SelectTrigger>
               <SelectContent>
@@ -303,7 +299,7 @@ export default function ActivityLog() {
             </Select>
 
             <Select value={sourceFilter} onValueChange={setSourceFilter}>
-              <SelectTrigger className="w-[150px]">
+              <SelectTrigger aria-label="Source" className="w-[150px]">
                 <SelectValue placeholder="Source" />
               </SelectTrigger>
               <SelectContent>
@@ -314,7 +310,7 @@ export default function ActivityLog() {
             </Select>
 
             <Select value={dateRange} onValueChange={setDateRange}>
-              <SelectTrigger className="w-[150px]">
+              <SelectTrigger aria-label="Date range" className="w-[150px]">
                 <SelectValue placeholder="Date Range" />
               </SelectTrigger>
               <SelectContent>
@@ -359,10 +355,13 @@ export default function ActivityLog() {
                         
                         return (
                           <div key={entry.id} className="border rounded-lg overflow-hidden">
-                            <div
-                              className="flex items-start gap-3 p-3 hover:bg-muted/50 transition-colors cursor-pointer"
-                              onClick={() => setExpandedId(isExpanded ? null : entry.id)}
-                            >
+                            <div className="relative flex items-start gap-3 p-3 transition-colors hover:bg-muted/50">
+                              {(entry.old_values || entry.new_values) && <button
+                                type="button" className="absolute inset-0 rounded-lg focus-visible:ring-inset"
+                                aria-label={`Details: ${entry.action} ${entry.entity_type} ${entry.entity_name || ''}`}
+                                aria-expanded={isExpanded}
+                                onClick={() => setExpandedId(isExpanded ? null : entry.id)}
+                              />}
                               <div className="p-2 rounded-full bg-muted">
                                 {getEntityIcon(entry.entity_type)}
                               </div>
@@ -381,8 +380,7 @@ export default function ActivityLog() {
                                       {link && entry.action !== "deleted" ? (
                                         <Link 
                                           to={link} 
-                                          className="text-sm text-primary hover:underline"
-                                          onClick={(e) => e.stopPropagation()}
+                                          className="relative break-all text-sm text-primary hover:underline"
                                         >
                                           {entry.entity_name}
                                         </Link>
@@ -402,7 +400,7 @@ export default function ActivityLog() {
                                     </>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2 mt-1 text-xs text-muted-foreground">
+                                <div className="flex flex-wrap items-center gap-2 mt-1 text-xs text-muted-foreground">
                                   {entry.source === 'api' ? (
                                     <span className="flex items-center gap-1">
                                       <Key className="h-3 w-3" />

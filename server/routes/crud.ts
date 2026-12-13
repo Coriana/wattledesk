@@ -1,8 +1,9 @@
 import { Router, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { queryAll, queryOne, execute } from '../db/database.js';
-import { authMiddleware, optionalAuthMiddleware, AuthRequest, requirePermission } from '../middleware/auth.js';
+import { authMiddleware, optionalAuthMiddleware, AuthRequest, getUserPermission, requirePermission } from '../middleware/auth.js';
 import { logActivity, getEntityName } from '../utils/activityLogger.js';
+import { workEntryLocked } from '../utils/workEntries.js';
 import type { ParsedQs } from 'qs';
 
 const router = Router();
@@ -10,6 +11,7 @@ const router = Router();
 const tableResourceMap: Record<string, string> = {
   clients: 'clients',
   client_contacts: 'clients',
+  client_contact_history: 'clients',
   jobs: 'jobs',
   job_assignments: 'jobs',
   job_assets: 'jobs',
@@ -22,6 +24,8 @@ const tableResourceMap: Record<string, string> = {
   purchase_allocations: 'purchases',
   items: 'inventory',
   inventory_movements: 'inventory',
+  item_price_history: 'inventory',
+  vendor_item_mappings: 'inventory',
   assets: 'assets',
   asset_documents: 'assets',
   asset_history: 'assets',
@@ -33,9 +37,11 @@ const tableResourceMap: Record<string, string> = {
   issue_items: 'issues',
   issue_jobs: 'issues',
   issue_bookmarks: 'issues',
+  issue_bookmark_links: 'issues',
   kb_articles: 'kb',
   kb_attachments: 'kb',
   kb_article_issues: 'kb',
+  kb_article_history: 'kb',
   vendors: 'vendors',
   vendor_contacts: 'vendors',
   locations: 'locations',
@@ -43,8 +49,10 @@ const tableResourceMap: Record<string, string> = {
   bank_accounts: 'banking',
   bank_transactions: 'banking',
   profiles: 'team',
+  profile_history: 'team',
   user_roles: 'team',
   roles: 'settings',
+  resources: 'settings',
   role_permissions: 'settings',
   company_settings: 'settings',
   trading_names: 'settings',
@@ -57,6 +65,25 @@ const tableResourceMap: Record<string, string> = {
 
 const allowedTables = new Set(Object.keys(tableResourceMap));
 const publicTables = new Set(['company_settings']);
+const identifier = /^[a-z_][a-z0-9_]*$/i;
+const brandingFields = new Set(['app_name','logo_url','favicon_url','name','currency','currency_locale']);
+const privateFields = new Set(['password_hash','key_hash']);
+const ledgerTables = new Set(['invoices','invoice_lines','payments','purchases','purchase_allocations','inventory_movements']);
+
+function presentRow(row: Record<string, unknown> | null) {
+  if (!row) return row;
+  for (const key of privateFields) delete row[key];
+  for (const key of ['scopes','tags','old_values','new_values']) {
+    const value = row[key];
+    if (typeof value !== 'string') continue;
+    try {
+      row[key] = JSON.parse(value,(field,item)=>privateFields.has(field) ? undefined : item);
+    } catch {
+      row[key] = key==='tags' ? value.split(',').map(tag=>tag.trim()) : null;
+    }
+  }
+  return row;
+}
 
 type RelationConfig = {
   table: string;
@@ -87,6 +114,22 @@ const relationMappings: Record<string, Record<string, RelationConfig>> = {
     clients: { table: 'clients', fk: 'client_id' },
     jobs: { table: 'jobs', fk: 'job_id' },
   },
+  invoice_lines: { invoices: { table: 'invoices', fk: 'invoice_id' } },
+  payments: { invoices: { table: 'invoices', fk: 'invoice_id' } },
+  inventory_movements: { items: { table: 'items', fk: 'item_id' }, jobs:{table:'jobs',fk:'job_id'} },
+  issue_jobs: {jobs:{table:'jobs',fk:'job_id'},issues:{table:'issues',fk:'issue_id'}},
+  issue_assets: {assets:{table:'assets',fk:'asset_id'},issues:{table:'issues',fk:'issue_id'}},
+  issue_items: {items:{table:'items',fk:'item_id'},issues:{table:'issues',fk:'issue_id'}},
+  issue_bookmark_links: {issue_bookmarks:{table:'issue_bookmarks',fk:'target_bookmark_id'}},
+  issue_bookmarks: {issues:{table:'issues',fk:'issue_id'}},
+  kb_article_issues: {issues:{table:'issues',fk:'issue_id'},kb_articles:{table:'kb_articles',fk:'article_id'}},
+  issues: {
+    purchases:{table:'purchases',fk:'purchase_id'},
+    clients: { table: 'clients', fk: 'client_id' },
+    jobs: { table: 'jobs', fk: 'job_id' },
+    vendors: { table: 'vendors', fk: 'vendor_id' },
+    assets: { table: 'assets', fk: 'asset_id' },
+  },
   purchases: {
     vendors: { table: 'vendors', fk: 'vendor_id' },
   },
@@ -107,6 +150,7 @@ const relationMappings: Record<string, Record<string, RelationConfig>> = {
     assets: { table: 'assets', fk: 'asset_id' },
   },
   user_roles: {
+    roles: { table:'roles',fk:'role_id' },
     role_id: { table: 'roles', fk: 'role_id' },
   },
   role_permissions: {
@@ -198,7 +242,7 @@ function normalizePayload(table: string, payload: Record<string, any>) {
       normalized[key] = value ? 1 : 0;
       return;
     }
-    if (Array.isArray(value)) {
+    if (value && typeof value === 'object') {
       normalized[key] = JSON.stringify(value);
     }
   });
@@ -367,13 +411,14 @@ function buildWhereClause(query: Record<string, any>, tableName: string): { clau
   };
 }
 
-async function attachRelations(table: string, rows: any[], relations: SelectRelation[]): Promise<void> {
+async function attachRelations(table: string, rows: any[], relations: SelectRelation[],userId?:string): Promise<void> {
   if (!rows.length || !relations.length) return;
   const tableRelations = relationMappings[table] || {};
 
   for (const rel of relations) {
     const config = tableRelations[rel.relationName];
     if (!config) continue;
+    if (!userId || (table!=='user_roles' && await getUserPermission(userId,tableResourceMap[config.table])==='none')) continue;
     const alias = rel.alias || rel.relationName;
 
     if (config.direction === 'hasMany') {
@@ -414,7 +459,8 @@ async function attachRelations(table: string, rows: any[], relations: SelectRela
       }
 
       const placeholders = ids.map(() => '?').join(',');
-      const result = queryAll<any>(`SELECT * FROM ${config.table} WHERE id IN (${placeholders})`, ids);
+      const projection = config.table==='profiles' ? 'id,full_name,email' : '*';
+      const result = queryAll<any>(`SELECT ${projection} FROM ${config.table} WHERE id IN (${placeholders})`, ids);
       if (result.error) continue;
 
       const map = new Map<string | number, any>();
@@ -433,13 +479,46 @@ function withAuth(
   handler: () => Promise<void>,
   options?: { write?: boolean },
 ) {
-  const isPublic = publicTables.has(table);
+  const isPublic = publicTables.has(table) && !options?.write;
   const runner = isPublic ? optionalAuthMiddleware : authMiddleware;
   runner(req, res, async () => {
+    const {fields,relations} = parseSelect(normalizeQueryValue(req.query.select) || '*');
+    const order = (normalizeQueryValue(req.query.order) || '').split(',').filter(Boolean).map(part=>part.trim().split('.')[0]);
+    const filters = Object.keys(req.query).map(key=>key.split('.')[0]);
+    const payload = Array.isArray(req.body) ? req.body : [req.body];
+    if (options?.write && (ledgerTables.has(table) || (table==='bank_transactions' &&
+        (req.method==='PATCH' || payload.some(row=>row?.is_reconciled || row?.matched_payment_id || row?.matched_purchase_id || row?.balance_effect))))) {
+      return void res.status(403).json({error:'Use the billing, stock or reconciliation controls to update the ledger.'});
+    }
+    const names = [...fields.filter(f=>f!=='*'),...order,...filters,...payload.flatMap(record=>Object.keys(record || {}))];
+    if (names.some(name=>!identifier.test(name) || privateFields.has(name.toLowerCase())) ||
+        relations.some(rel=>!identifier.test(rel.relationName) || (rel.alias && !identifier.test(rel.alias))) ||
+        (normalizeQueryValue(req.query.or) || '').split(',').some(part=>part && !identifier.test(part.replace(/^\(/,'').split('.')[0]))) {
+      return void res.status(400).json({error:'Invalid column name.'});
+    }
+    if (isPublic && !req.user && [...fields,...order,...filters.filter(f=>!['select','limit','offset','count','order'].includes(f))].some(key=>!brandingFields.has(key))) {
+      return void res.status(401).json({error:'Authentication required.'});
+    }
+    const ownerOnly = ['api_keys','api_request_log'].includes(table) || (options?.write && ['roles','role_permissions','resources'].includes(table));
+    if (ownerOnly && !queryOne("SELECT 1 FROM user_roles WHERE user_id=? AND role_id='role-owner'",[req.user!.id]).data) {
+      return void res.status(403).json({error:'Only owners can manage access.'});
+    }
+    if (options?.write && (table==='user_roles' || (table==='profiles' && (req.method!=='PATCH' || !req.params.id || 'email' in req.body || 'id' in req.body)))) {
+      return void res.status(403).json({error:'Use the team account controls.'});
+    }
+    if (options?.write && table==='profiles' && (req.user!.id===req.params.id && !req.body.is_active ||
+        (req.user!.id!==req.params.id && queryOne("SELECT 1 FROM user_roles WHERE user_id=? AND role_id='role-owner'",[req.params.id]).data))) {
+      return void res.status(403).json({error:'This account is protected.'});
+    }
     if (!isPublic) {
       const resource = tableResourceMap[table];
       const permission = requirePermission(resource, options?.write ? 'write' : 'read');
-      await permission(req, res, handler);
+      await permission(req, res, () => {
+        if (options?.write && workEntryLocked(table, req.method, req.params.id as string, req.body)) {
+          return void res.status(409).json({error:'Edit an individual entry that is not linked to an invoice or purchase.'});
+        }
+        return handler();
+      });
       return;
     }
     await handler();
@@ -511,14 +590,14 @@ router.get('/:table', (req: AuthRequest, res: Response) => {
     }
 
     const data = result.data || [];
-    await attachRelations(tableParam, data, relations);
+    await attachRelations(tableParam, data, relations,req.user?.id);
 
     if (normalizeQueryValue(count) === 'exact') {
       const countResult = queryOne<{ count: number }>(`SELECT COUNT(*) as count FROM ${tableParam} ${clause}`, params);
       res.setHeader('Content-Range', `0-${data.length}/${countResult.data?.count || 0}`);
     }
 
-    res.json(data);
+    res.json(data.map(presentRow));
   });
 });
 
@@ -546,8 +625,8 @@ router.get('/:table/:id', (req: AuthRequest, res: Response) => {
       return;
     }
 
-    await attachRelations(tableParam, [result.data], relations);
-    res.json(result.data);
+    await attachRelations(tableParam, [result.data], relations,req.user?.id);
+    res.json(presentRow(result.data));
   });
 });
 
@@ -719,7 +798,7 @@ router.patch('/:table/:id', (req: AuthRequest, res: Response) => {
         source: 'browser',
       });
     }
-    res.json(updated.data);
+    res.json(presentRow(updated.data));
   }, { write: true });
 });
 
@@ -773,7 +852,7 @@ router.patch('/:table', (req: AuthRequest, res: Response) => {
         source: 'browser',
       });
     });
-    res.json(updated.data || []);
+    res.json((updated.data || []).map(presentRow));
   }, { write: true });
 });
 
@@ -876,7 +955,7 @@ router.delete('/:table/:id', (req: AuthRequest, res: Response) => {
   }, { write: true });
 });
 
-router.post('/rpc/:function', (req: AuthRequest, res: Response) => {
+router.post('/rpc/:function', authMiddleware, async (req: AuthRequest, res: Response) => {
   const { function: fn } = req.params;
   const authenticated = req.headers.authorization;
   if (!authenticated) {
@@ -885,6 +964,43 @@ router.post('/rpc/:function', (req: AuthRequest, res: Response) => {
   }
 
   switch (fn) {
+    case 'search_records': {
+      const term = String(req.body.term || '').trim().slice(0, 100);
+      const matches: { name: string; href: string }[] = [];
+      const sources = [
+        ['jobs', 'jobs', "job_number || ' · ' || name"],
+        ['clients', 'clients', 'name'],
+        ['invoices', 'invoices', 'invoice_number'],
+        ['items', 'inventory', "sku || ' · ' || name"],
+        ['assets', 'assets', "asset_tag || ' · ' || name"],
+        ['vendors', 'vendors', 'name'],
+        ['issues', 'issues', 'title'],
+        ['locations', 'locations', 'name'],
+        ['kb_articles', 'knowledge-base', 'title'],
+      ];
+      for (const [table, route, label] of sources) {
+        if (!term || await getUserPermission(req.user!.id, tableResourceMap[table]) === 'none') continue;
+        const rows = queryAll<{ id: string; name: string }>(
+          `SELECT id, ${label} AS name FROM ${table} WHERE instr(lower(${label}), lower(?)) > 0
+           ORDER BY instr(lower(${label}), lower(?)), name LIMIT 5`, [term, term]);
+        if (rows.error) return void res.status(500).json({ error: 'Search failed' });
+        for (const row of rows.data || []) matches.push({ name: row.name, href: `/${route}/${row.id}` });
+      }
+      res.json(matches);
+      break;
+    }
+    case 'my_access': {
+      const role = queryOne(
+        `SELECT r.id, r.name, r.description, r.is_system FROM roles r
+         JOIN user_roles u ON u.role_id = r.id WHERE u.user_id = ?`, [req.user!.id],
+      );
+      const permissions = queryAll<{ name: string; permission: string }>(
+        `SELECT r.name, p.permission FROM user_roles u JOIN role_permissions p ON u.role_id = p.role_id
+         JOIN resources r ON r.id = p.resource_id WHERE u.user_id = ?`, [req.user!.id],
+      );
+      res.json({ role: role.data, permissions: Object.fromEntries((permissions.data || []).map(p => [p.name, p.permission])) });
+      break;
+    }
     case 'is_setup_complete':
       {
         const result = queryOne<{ setup_completed: number }>('SELECT setup_completed FROM company_settings LIMIT 1');
@@ -906,7 +1022,7 @@ router.post('/rpc/:function', (req: AuthRequest, res: Response) => {
 
         const permission = ignoringResult.data?.permission;
         const isWritable = permission === 'write';
-        const isReadable = permission !== 'none';
+        const isReadable = permission === 'read' || isWritable;
         res.json(fn === 'can_write' ? isWritable : isReadable);
       }
       break;

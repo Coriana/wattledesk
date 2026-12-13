@@ -72,7 +72,7 @@ export default function LocationSelector({ value, onChange, label = 'Location', 
         value={value || '__none__'}
         onValueChange={(v) => onChange(v === '__none__' ? null : v)}
       >
-        <SelectTrigger>
+        <SelectTrigger aria-label={label}>
           <SelectValue placeholder="Select location" />
         </SelectTrigger>
         <SelectContent>

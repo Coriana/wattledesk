@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
+import { useBranding } from '@/contexts/BrandingContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -44,6 +45,7 @@ interface Account {
 }
 
 export default function Banking() {
+  const { formatCurrency } = useBranding();
   const [accounts, setAccounts] = useState<BankAccount[]>([]);
   const [chartAccounts, setChartAccounts] = useState<Account[]>([]);
   const [loading, setLoading] = useState(true);
@@ -257,7 +259,7 @@ export default function Banking() {
           </CardHeader>
           <CardContent>
             <div className={`text-2xl font-bold ${totalBalance >= 0 ? 'text-green-600' : 'text-red-600'}`}>
-              ${totalBalance.toLocaleString('en-AU', { minimumFractionDigits: 2 })}
+              {formatCurrency(totalBalance)}
             </div>
             <p className="text-xs text-muted-foreground">
               Across {accounts.length} account{accounts.length !== 1 ? 's' : ''}
@@ -271,7 +273,7 @@ export default function Banking() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-green-600">
-              ${positiveAccounts.reduce((sum, acc) => sum + Number(acc.current_balance), 0).toLocaleString('en-AU', { minimumFractionDigits: 2 })}
+              {formatCurrency(positiveAccounts.reduce((sum, acc) => sum + Number(acc.current_balance), 0))}
             </div>
             <p className="text-xs text-muted-foreground">
               {positiveAccounts.length} account{positiveAccounts.length !== 1 ? 's' : ''}
@@ -285,7 +287,7 @@ export default function Banking() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold text-red-600">
-              ${Math.abs(negativeAccounts.reduce((sum, acc) => sum + Number(acc.current_balance), 0)).toLocaleString('en-AU', { minimumFractionDigits: 2 })}
+              {formatCurrency(Math.abs(negativeAccounts.reduce((sum, acc) => sum + Number(acc.current_balance), 0)))}
             </div>
             <p className="text-xs text-muted-foreground">
               {negativeAccounts.length} account{negativeAccounts.length !== 1 ? 's' : ''}
@@ -320,7 +322,7 @@ export default function Banking() {
                   <div className="flex items-center justify-between">
                     <CardTitle className="text-lg">{account.name}</CardTitle>
                     <div className="flex items-center gap-2">
-                      {account.is_default && (
+                      {!!account.is_default && (
                         <Badge variant="secondary">Default</Badge>
                       )}
                       {!account.is_active && (
@@ -336,7 +338,7 @@ export default function Banking() {
                   <div className="flex items-center justify-between">
                     <div>
                       <p className={`text-2xl font-bold ${Number(account.current_balance) >= 0 ? 'text-green-600' : 'text-red-600'}`}>
-                        ${Number(account.current_balance).toLocaleString('en-AU', { minimumFractionDigits: 2 })}
+                        {formatCurrency(account.current_balance)}
                       </p>
                       {account.bsb && account.account_number && (
                         <p className="text-xs text-muted-foreground">

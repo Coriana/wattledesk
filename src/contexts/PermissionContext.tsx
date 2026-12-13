@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useContext, ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from './AuthContext';
 
@@ -25,72 +26,18 @@ const PermissionContext = createContext<PermissionContextType | undefined>(undef
 
 export function PermissionProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
-  const [permissions, setPermissions] = useState<Record<string, PermissionLevel>>({});
-  const [role, setRole] = useState<Role | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [isOwner, setIsOwner] = useState(false);
-
-  const fetchPermissions = async () => {
-    if (!user) {
-      setPermissions({});
-      setRole(null);
-      setIsOwner(false);
-      setLoading(false);
-      return;
-    }
-
-    try {
-      // Fetch user's role
-      const { data: userRoleData } = await supabase
-        .from('user_roles')
-        .select(`
-          role_id,
-          roles:role_id (
-            id,
-            name,
-            description,
-            is_system
-          )
-        `)
-        .eq('user_id', user.id)
-        .maybeSingle();
-
-      if (userRoleData?.roles) {
-        const roleData = userRoleData.roles as unknown as Role;
-        setRole(roleData);
-        setIsOwner(roleData.name?.toLowerCase() === 'owner');
-
-        // Fetch permissions for this role
-        const { data: permissionsData } = await supabase
-          .from('role_permissions')
-          .select(`
-            permission,
-            resources:resource_id (
-              name
-            )
-          `)
-          .eq('role_id', roleData.id);
-
-        if (permissionsData) {
-          const permMap: Record<string, PermissionLevel> = {};
-          permissionsData.forEach((p: any) => {
-            if (p.resources?.name) {
-              permMap[p.resources.name] = p.permission as PermissionLevel;
-            }
-          });
-          setPermissions(permMap);
-        }
-      }
-    } catch (error) {
-      console.error('Error fetching permissions:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchPermissions();
-  }, [user]);
+  // Staff can read their own access without needing access to Team or Settings.
+  const { data, isLoading: loading, refetch } = useQuery({
+    queryKey: ['access', user?.id],
+    enabled: Boolean(user),
+    queryFn: async () => {
+      const result = await supabase.rpc<Pick<PermissionContextType, 'role' | 'permissions'>>('my_access');
+      if (result.error) throw new Error(result.error.message);
+      return result.data;
+    },
+  });
+  const { role = null, permissions = {} } = data ?? {};
+  const isOwner = role?.id === 'role-owner';
 
   const canRead = (resource: string): boolean => {
     const perm = permissions[resource];
@@ -109,7 +56,7 @@ export function PermissionProvider({ children }: { children: ReactNode }) {
       canRead, 
       canWrite, 
       isOwner,
-      refetchPermissions: fetchPermissions 
+      refetchPermissions: async () => { await refetch(); }
     }}>
       {children}
     </PermissionContext.Provider>

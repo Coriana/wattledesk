@@ -1,5 +1,12 @@
 import { useEffect, useState, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Picker } from '@/components/shared/Editor';
+import { RecordOverview } from '@/components/shared/RecordOverview';
+import { EmptyState, StatusBadge } from '@/components/shared/Workspace';
+import { useRecordMode } from '@/hooks/useWorkspace';
+import { displayDate } from '@/lib/formatting';
+import { unwrap } from '@/lib/records';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -89,6 +96,8 @@ export default function IssueDetail() {
   const { toast } = useToast();
   const { user } = useAuth();
   const isNew = id === 'new';
+  const [params] = useSearchParams();
+  const [note,setNote] = useState('');
   
   const [loading, setLoading] = useState(!isNew);
   const [saving, setSaving] = useState(false);
@@ -120,13 +129,19 @@ export default function IssueDetail() {
   const originalItemIds = useRef<string[]>([]);
   
   const [issue, setIssue] = useState<any>({
+    client_id:params.get('client'),
     title: '',
     description: '',
     severity: 'medium',
     status: 'open',
     due_date: null,
-    vendor_id: null,
+    vendor_id: params.get('vendor'),
     purchase_id: null,
+  });
+  const mode = useRecordMode('issues',issue.title);
+  const {data:clients=[]} = useQuery<{id:string;name:string}[]>({
+    queryKey:['issue-clients',user.id],enabled:mode.canRead('clients'),
+    queryFn:async()=>unwrap(await supabase.from('clients').select('id,name').order('name')),
   });
 
   useEffect(() => {
@@ -172,6 +187,8 @@ export default function IssueDetail() {
   async function fetchAssets() {
     const { data } = await supabase.from('assets').select('id, name, asset_tag').order('name');
     setAssets(data || []);
+    const linked = data?.find(a=>a.id===params.get('asset'));
+    if (linked && isNew) setLinkedAssets([{...linked,asset_id:linked.id}]);
   }
 
   async function fetchVendors() {
@@ -260,10 +277,10 @@ export default function IssueDetail() {
     
     if (commentsData) {
       const userIds = [...new Set(commentsData.map(c => c.user_id).filter(Boolean))];
-      const { data: profiles } = await supabase
+      const { data: profiles } = mode.canRead('team') && userIds.length ? await supabase
         .from('profiles')
         .select('id, full_name, email')
-        .in('id', userIds);
+        .in('id', userIds) : {data:[user]};
       
       const profileMap = new Map((profiles || []).map(p => [p.id, p.full_name || p.email]));
       
@@ -341,6 +358,7 @@ export default function IssueDetail() {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       fetchComments();
+      setNote('');
       toast({ title: 'Note added' });
     }
   }
@@ -674,6 +692,7 @@ export default function IssueDetail() {
       fetchLinkedEntities();
       fetchComments();
       toast({ title: 'Issue updated' });
+      mode.done();
     }
     setSaving(false);
   }
@@ -699,12 +718,46 @@ export default function IssueDetail() {
     : purchases;
 
   if (loading) return <div>Loading...</div>;
+  const client = clients.find(c=>c.id===issue.client_id);
+  if (mode.overview) return <RecordOverview label="Issues" title={issue.title} status={issue.status} back={mode.back} edit={mode.writable?mode.edit:null}>
+    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="min-w-0 space-y-4">
+        <section className="panel space-y-4 p-5">
+          <div className="flex flex-wrap items-center gap-3"><StatusBadge value={issue.severity} />Due {displayDate(issue.due_date)}
+            {client && <Link className="quiet-link" to={`/clients/${client.id}`}>{client.name}</Link>}
+          </div>
+          <p className="whitespace-pre-wrap break-words">{issue.description || 'No description added.'}</p>
+        </section>
+        <section className="panel divide-y">
+          <div className="panel-heading"><h2 className="section-title">Activity & notes</h2></div>
+          {mode.writable && <form className="space-y-2 p-5" onSubmit={e=>{e.preventDefault();handleAddNote(note);}}>
+            <Textarea aria-label="New note" value={note} onChange={e=>setNote(e.target.value)} placeholder="Add an update…" />
+            <Button size="sm" disabled={!note.trim()}>Add note</Button>
+          </form>}
+          {!comments.length && <EmptyState title="No activity yet" />}
+          {comments.map(c=><div className="p-5" key={c.id}><p className="text-xs text-muted-foreground">{c.user_name} · {displayDate(c.created_at,'d MMM yyyy, HH:mm')}</p>
+            <p className="mt-2 whitespace-pre-wrap break-words">{c.content}</p></div>)}
+        </section>
+      </div>
+      <aside className="panel space-y-3 p-5">
+        <h2 className="section-title">Linked records</h2>
+        {linkedJobs.map(j=><Link className="quiet-link block" key={j.id} to={`/jobs/${j.job_id}`}>{j.job_number} · {j.name}</Link>)}
+        {linkedAssets.map(a=><Link className="quiet-link block" key={a.id} to={`/assets/${a.asset_id}`}>{a.asset_tag} · {a.name}</Link>)}
+        {linkedItems.map(i=><Link className="quiet-link block" key={i.id} to={`/inventory/${i.item_id}`}>{i.sku} · {i.name}</Link>)}
+        {issue.vendor_id && <Link className="quiet-link block" to={`/vendors/${issue.vendor_id}`}>{vendors.find(v=>v.id===issue.vendor_id)?.name}</Link>}
+        {linkedArticles.map(a=><Link className="quiet-link block" key={a.id} to={`/knowledge-base/${a.article_id}`}>{a.article_title}</Link>)}
+        {bookmarks.map(b=><p key={b.id} className="break-words">{b.bookmark_label} · {b.content}</p>)}
+        {linkedBookmarks.map(b=><Link className="quiet-link block" key={b.id} to={`/issues/${b.bookmark.issue_id}`}>{b.bookmark.bookmark_label}</Link>)}
+        {mode.writable && <Button size="sm" variant="outline" onClick={mode.edit}>Manage links</Button>}
+      </aside>
+    </div>
+  </RecordOverview>;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" size="icon" asChild>
-          <Link to="/issues"><ArrowLeft className="h-4 w-4" /></Link>
+          <Link aria-label="Cancel" to={isNew?mode.back:`/issues/${id}`} onClick={()=>{if (!isNew) {fetchIssue();fetchLinkedEntities();}}}><ArrowLeft className="h-4 w-4" /></Link>
         </Button>
         <div className="flex-1">
           <h1 className="text-3xl font-bold">{isNew ? 'Log Issue' : issue.title}</h1>
@@ -727,15 +780,16 @@ export default function IssueDetail() {
             <CardHeader><CardTitle>Issue Details</CardTitle></CardHeader>
             <CardContent className="space-y-4">
               <div className="space-y-2">
-                <Label>Title *</Label>
-                <Input 
+                <Label htmlFor="title">Title *</Label>
+                <Input id="title"
                   value={issue.title} 
                   onChange={(e) => setIssue({ ...issue, title: e.target.value })} 
                 />
               </div>
               <div className="space-y-2">
+                {mode.canRead('clients') && <Picker label="Client" options={clients} value={issue.client_id} onChange={client_id=>setIssue({...issue,client_id})} />}
                 <Label>Description</Label>
-                <Textarea 
+                <Textarea aria-label="Description"
                   value={issue.description || ''} 
                   onChange={(e) => setIssue({ ...issue, description: e.target.value })} 
                   rows={4} 
@@ -745,7 +799,7 @@ export default function IssueDetail() {
                 <div className="space-y-2">
                   <Label>Severity</Label>
                   <Select value={issue.severity} onValueChange={(v) => setIssue({ ...issue, severity: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger aria-label="Severity"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="low">Low</SelectItem>
                       <SelectItem value="medium">Medium</SelectItem>
@@ -757,7 +811,7 @@ export default function IssueDetail() {
                 <div className="space-y-2">
                   <Label>Status</Label>
                   <Select value={issue.status} onValueChange={(v) => setIssue({ ...issue, status: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger aria-label="Status"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="open">Open</SelectItem>
                       <SelectItem value="in_progress">In Progress</SelectItem>
@@ -770,7 +824,7 @@ export default function IssueDetail() {
               <div className="space-y-2">
                 <Label>Due Date</Label>
                 <Input 
-                  type="date" 
+                  aria-label="Due date" type="date"
                   value={issue.due_date || ''} 
                   onChange={(e) => setIssue({ ...issue, due_date: e.target.value || null })} 
                 />
@@ -782,7 +836,7 @@ export default function IssueDetail() {
                     value={issue.vendor_id || '__none__'} 
                     onValueChange={(v) => setIssue({ ...issue, vendor_id: v === '__none__' ? null : v, purchase_id: null })}
                   >
-                    <SelectTrigger><SelectValue placeholder="Select vendor" /></SelectTrigger>
+                    <SelectTrigger aria-label="Vendor"><SelectValue placeholder="Select vendor" /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__none__">None</SelectItem>
                       {vendors.map(v => (
@@ -797,7 +851,7 @@ export default function IssueDetail() {
                     value={issue.purchase_id || '__none__'} 
                     onValueChange={(v) => setIssue({ ...issue, purchase_id: v === '__none__' ? null : v })}
                   >
-                    <SelectTrigger><SelectValue placeholder="Select purchase" /></SelectTrigger>
+                    <SelectTrigger aria-label="Purchase"><SelectValue placeholder="Select purchase" /></SelectTrigger>
                     <SelectContent>
                       <SelectItem value="__none__">None</SelectItem>
                       {filteredPurchases.map(p => (
