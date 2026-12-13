@@ -106,7 +106,7 @@ export default function JobProfitLossReport() {
       </p>
       {uncostedHours > 0 && <p className="text-warning">{round2(uncostedHours)} hours have no labour cost rate and contribute zero cost.</p>}
       <section className="panel overflow-auto">
-        <table aria-label="Profitability by job" className="block w-full text-left text-[13px] xl:table xl:text-right print:table print:text-right print:text-[10px] xl:[&_td]:px-2 [&_th]:px-2">
+        <table aria-label="Profitability by job" className="block w-full text-left text-[13px] xl:table xl:text-right print:table print:text-right print:text-[10px] xl:[&_td]:px-2 [&_th]:px-2 print:[&_th]:text-[10px]">
           <thead className="hidden xl:table-header-group print:table-header-group">
             <tr>
               <th scope="col" className="text-left">Job</th>
@@ -130,12 +130,12 @@ export default function JobProfitLossReport() {
                   </td>
                   <td className="col-start-3 row-start-1 text-right xl:text-left">{job.status ? <StatusBadge value={job.status} /> : '—'}</td>
                   {columns.map(([key, label]) => (
-                    <td key={key} className={cn('xl:whitespace-nowrap', key === 'profit' && (job.profit >= 0 ? 'font-medium text-success' : 'font-medium text-destructive'))}>
+                    <td key={key} className={cn('xl:whitespace-nowrap print:whitespace-nowrap', key === 'profit' && (job.profit >= 0 ? 'font-medium text-success' : 'font-medium text-destructive'))}>
                       <span className={compactLabel}>{label}</span>
                       {job[key] == null ? '—' : money(job[key])}
                     </td>
                   ))}
-                  <td className="xl:whitespace-nowrap"><span className={compactLabel}>Margin</span>{percent == null ? '—' : `${percent.toFixed(1)}%`}</td>
+                  <td className="xl:whitespace-nowrap print:whitespace-nowrap"><span className={compactLabel}>Margin</span>{percent == null ? '—' : `${percent.toFixed(1)}%`}</td>
                   <td><span className={compactLabel}>Uncosted hours</span>{round2(job.uncosted_hours)}</td>
                 </tr>
               );
