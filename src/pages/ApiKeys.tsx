@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/contexts/PermissionContext';
-import { supabase } from '@/integrations/supabase/client';
+import { apiFetch, supabase } from '@/integrations/supabase/client';
 
 interface ApiKey {
   id: string;
@@ -65,8 +65,6 @@ const AVAILABLE_SCOPES = [
   { value: 'team', label: 'Team directory' },
 ];
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
-
 export default function ApiKeys() {
   const { user } = useAuth();
   const { isOwner, canWrite } = usePermissions();
@@ -77,6 +75,7 @@ export default function ApiKeys() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
+  const [creating, setCreating] = useState(false);
   const [showKeyDialog, setShowKeyDialog] = useState(false);
   const [newKeyValue, setNewKeyValue] = useState('');
   const [selectedKeyLogs, setSelectedKeyLogs] = useState<string | null>(null);
@@ -184,11 +183,13 @@ export default function ApiKeys() {
   };
 
   const handleCreateKey = async () => {
+    if (creating) return;
     if (!newKeyName.trim()) {
       toast({ title: 'Error', description: 'Please enter a key name', variant: 'destructive' });
       return;
     }
 
+    setCreating(true);
     try {
       let expiresAt: string | null = null;
       if (newKeyExpiry !== 'never') {
@@ -199,14 +200,9 @@ export default function ApiKeys() {
       }
 
       const keyUserId = isOwner && newKeyUserId ? newKeyUserId : user?.id;
-      const token = localStorage.getItem('auth_token');
-
-      const response = await fetch(`${API_URL}/auth/api-keys`, {
+      const response = await apiFetch('/auth/api-keys', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: newKeyName,
           scopes: newKeyScopes,
@@ -215,10 +211,11 @@ export default function ApiKeys() {
         }),
       });
 
-      const data = await response.json();
+      if (response.status === 401) return; // apiFetch handles sign-out and the return URL.
+      const data = await response.json().catch(() => null);
 
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to create API key');
+      if (!response.ok || !data?.key) {
+        throw new Error(data?.error || 'Failed to create API key');
       }
 
       setNewKeyValue(data.key);
@@ -234,6 +231,8 @@ export default function ApiKeys() {
     } catch (error) {
       console.error('Error creating API key:', error);
       toast({ title: 'Error', description: (error as Error).message || 'Failed to create API key', variant: 'destructive' });
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -566,8 +565,8 @@ export default function ApiKeys() {
       </Tabs>
 
       {/* Create API Key Dialog */}
-      <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
-        <DialogContent>
+      <Dialog open={showCreateDialog} onOpenChange={value => !creating && setShowCreateDialog(value)}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Create API Key</DialogTitle>
             <DialogDescription>
@@ -650,14 +649,14 @@ export default function ApiKeys() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowCreateDialog(false)}>Cancel</Button>
-            <Button disabled={!newKeyName.trim() || !newKeyScopes.length} onClick={handleCreateKey}>Create Key</Button>
+            <Button variant="outline" disabled={creating} onClick={() => setShowCreateDialog(false)}>Cancel</Button>
+            <Button disabled={creating || !newKeyName.trim() || !newKeyScopes.length} onClick={handleCreateKey}>{creating ? 'Creating…' : 'Create Key'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* Show New Key Dialog */}
-      <Dialog open={showKeyDialog} onOpenChange={setShowKeyDialog}>
+      <Dialog open={showKeyDialog} onOpenChange={open => { setShowKeyDialog(open); if (!open) setNewKeyValue(''); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">

@@ -59,11 +59,12 @@ export default function Team() {
         setMember(undefined);
       }
       void cache.invalidateQueries({ queryKey: ['list'] });
+      void cache.invalidateQueries({ queryKey: ['search'] });
     },
   });
-  function open(row?:RecordRow) {
+  function open(row?: RecordRow, withLink = false) {
     save.reset();
-    setInvite(false);
+    setInvite(withLink);
     setInvitation(undefined);
     setCopied(false);
     setRole(String(row?.role_id || roles.find(r => r.is_default)?.id || 'role-staff'));
@@ -88,6 +89,10 @@ export default function Team() {
     <Directory resource="team" description="People, responsibilities and workspace access."
       columns={[['name','Member'],['email','Email'],['job_title','Position'],['department','Department'],['role','Role','badge'],['status','Status','badge']]}
       filters={{role:{},status:{active:'Active',inactive:'Inactive'}}}
+      empty={writable ? <>
+        Invite a colleague to join your workspace.
+        <div className="mt-3"><Button variant="outline" size="sm" onClick={() => open(undefined, true)}><UserPlus />Invite a teammate</Button></div>
+      </> : 'Ask an owner or team administrator to invite a colleague.'}
       rowActions={row=>writable && row.id!==user?.id && (isOwner || row.role_id!=='role-owner') && <Button variant="outline" size="sm" onClick={()=>open(row)}>Change role</Button>}>
       {isOwner && <Button variant="outline" asChild><Link to="/roles"><Shield />Permissions</Link></Button>}
       {writable && <Button onClick={()=>open()}><UserPlus />Add member</Button>}
@@ -125,7 +130,7 @@ export default function Team() {
                 <Switch checked={invite} onCheckedChange={setInvite} disabled={save.isPending} />
               </label>
               {invite ? (
-                <p className="text-sm text-muted-foreground">The invitation is emailed when SMTP is configured. You can also copy the link.</p>
+                <p className="text-sm text-muted-foreground">Copy the link to share it directly. It expires in 72 hours and is also emailed when SMTP is configured.</p>
               ) : (
                 <>
                   <Field name="full_name" label="Full name" required />

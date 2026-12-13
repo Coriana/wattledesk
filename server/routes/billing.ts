@@ -127,8 +127,54 @@ router.post('/invoice-status',requirePermission('invoices','write'),(req:AuthReq
   catch(err) { res.status(409).json({error:(err as Error).message}); }
 });
 
+router.post('/payment-summary', async (req:AuthRequest,res) => {
+  if (!req.user) return void res.status(401).json({error:'Authentication required'});
+  const [payments, purchases] = await Promise.all([
+    getUserPermission(req.user.id,'payments'),
+    getUserPermission(req.user.id,'purchases'),
+  ]);
+  if (payments === 'none' && purchases === 'none') return void res.status(403).json({error:'Access denied'});
+
+  const db = getDatabase();
+  const income = payments === 'none' ? null : db.prepare(`
+    SELECT round(coalesce(sum(amount),0),2) AS total, count(*) AS count
+    FROM payments WHERE coalesce(method,'') != 'credit'
+  `).get() as {total:number;count:number};
+  const expenses = purchases === 'none' ? null : db.prepare(`
+    SELECT round(coalesce(sum(total),0),2) AS total, count(*) AS count FROM purchases
+  `).get() as {total:number;count:number};
+  res.json({income, expenses, net:income && expenses ? round(income.total-expenses.total) : null});
+});
+
+// The receipt form needs outstanding balances and unused credit, not a copy
+// of every paid invoice in the workspace. A direct invoice link needs one row.
+router.post('/receipt-options', requirePermission('payments', 'write'), requirePermission('invoices', 'write'), async (req: AuthRequest, res) => {
+  const input = z.object({ invoiceId: z.string().min(1).optional() }).safeParse(req.body);
+  if (!input.success) return void res.status(400).json({ error: 'Choose an invoice.' });
+  const { invoiceId } = input.data;
+  const db = getDatabase();
+  const showClients = await getUserPermission(req.user!.id, 'clients') !== 'none';
+  const canDeposit = await getUserPermission(req.user!.id, 'banking') === 'write';
+  const invoices = db.prepare(`
+    WITH credits AS (
+      SELECT client_id,round(sum(round(amount_paid-total,2)),2) AS available
+      FROM invoices WHERE status='paid' AND amount_paid>total
+      GROUP BY client_id
+    )
+    SELECT i.id,i.invoice_number,${showClients ? 'c.name' : 'NULL'} AS client,
+      round(max(0,i.total-coalesce(i.amount_paid,0)),2) AS due,coalesce(cr.available,0) AS available
+    FROM invoices i LEFT JOIN credits cr ON cr.client_id=i.client_id
+    ${showClients ? 'LEFT JOIN clients c ON c.id=i.client_id' : ''}
+    WHERE i.status IN ('sent','partially_paid','overdue') ${invoiceId ? 'AND i.id=?' : ''}
+    ORDER BY i.due_date,i.invoice_number
+  `).all(...(invoiceId ? [invoiceId] : []));
+  const banks = canDeposit ? db.prepare('SELECT id,name FROM bank_accounts WHERE is_active=1 ORDER BY name').all() : [];
+  res.json({ invoices, banks });
+});
+
 const payment = z.object({
   invoice_id:z.string().min(1),amount:z.number().finite().nonnegative(),credit:z.number().finite().nonnegative(),date,
+  expectedDue:z.number().finite().nonnegative().optional(),
   method:z.enum(['bank_transfer','card','cash','cheque','paypal','other']),reference:z.string(),notes:z.string(),bank:z.string().nullish(),
 });
 
@@ -144,7 +190,11 @@ router.post('/receive',requirePermission('payments','write'),requirePermission('
     if (!inv || !['sent','overdue','partially_paid'].includes(inv.status)) throw new Error('This invoice is no longer open.');
     const cash = round(p.amount);
     const credit = round(p.credit);
-    if (cash+credit <= 0 || credit > round(inv.total-inv.amount_paid)) throw new Error('Check the amount and credit applied.');
+    const due = Math.max(0, round(inv.total-inv.amount_paid));
+    if (p.expectedDue !== undefined && round(p.expectedDue) !== due) {
+      throw new Error('Another payment changed the balance. Reopen the receipt to review it.');
+    }
+    if (cash+credit <= 0 || credit > due) throw new Error('Check the amount and credit applied.');
     let remaining = credit;
     const sources = db.prepare(`SELECT * FROM invoices WHERE client_id=? AND status='paid' AND amount_paid>total ORDER BY issue_date,id`).all(inv.client_id) as Invoice[];
     for (const source of sources) {
@@ -153,7 +203,7 @@ router.post('/receive',requirePermission('payments','write'),requirePermission('
       db.prepare('UPDATE invoices SET amount_paid=round(amount_paid-?,2) WHERE id=?').run(used,source.id);
       remaining = round(remaining-used);
     }
-    if (remaining > 0) throw new Error('Available credit changed. Refresh and try again.');
+    if (remaining > 0) throw new Error('Available credit changed. Reopen the receipt to review it.');
     function record(amount:number,method:string,reference:string) {
       const id = randomUUID();
       db.prepare('INSERT INTO payments(id,invoice_id,amount,date,method,reference,notes,created_by,bank_account_id) VALUES(?,?,?,?,?,?,?,?,?)')

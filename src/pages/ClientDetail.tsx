@@ -44,6 +44,8 @@ function ClientRecord({ id }: { id: string }) {
   const { data, error, refetch } = useQuery({
     queryKey: ['client', user.id, id],
     gcTime:0,
+    refetchOnWindowFocus: !editing,
+    refetchOnReconnect: !editing,
     enabled: !isNew || writable,
     queryFn: async () => {
       const client: Partial<Client> = isNew ? { is_active:true, default_billable_time:true, default_billable_expenses:true,

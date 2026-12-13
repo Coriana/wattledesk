@@ -68,7 +68,7 @@ export default function Invoices() {
     <PageHeader title="Invoices" description="Review drafts, collect balances and follow up on late payments.">
       {canWrite('invoices') && <Button asChild><Link to="/invoices/new"><Plus />New invoice</Link></Button>}
     </PageHeader>
-    <RecordTable resource="invoices" initialSort="-issue_date" columns={[
+    <RecordTable resource="invoices" selectionLimit={100} initialSort="-issue_date" columns={[
       ['invoice_number','Invoice'],['client','Client'],['issue_date','Issued','date'],['due_date','Due','date'],
       ['total','Total','money'],['amount_paid','Paid','money'],['balance','Balance','money'],['status','Status','badge'],
     ]} filters={{status:{'sent|partially_paid|overdue':'Outstanding',draft:'Draft',sent:'Sent',partially_paid:'Partially paid',overdue:'Overdue',paid:'Paid',void:'Void',written_off:'Written off'}}}

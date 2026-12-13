@@ -30,19 +30,27 @@ export default function InvoiceDetail() {
   const { user } = useAuth();
   const { canRead } = usePermissions();
   const [params] = useSearchParams();
+  const [editing, setEditing] = useState(id === 'new');
   const job = useJob(id === 'new' && canRead('jobs') ? params.get('job') : null);
   const { data, error, refetch } = useQuery({
     queryKey:['invoice',user.id,id],
     gcTime:0,
+    // A new document revision remounts the editor. Keep in-progress edits intact.
+    refetchOnWindowFocus: !editing,
+    refetchOnReconnect: !editing,
     queryFn:() => workspace<BillingData>('invoice',{id}),
   });
   const { back } = useWorkspace(data?.invoice?.invoice_number);
   if (error || job.error) return <ErrorState message={(error || job.error).message} retry={() => {refetch();if (job.error) job.refetch();}} />;
   if (!data || job.isLoading) return <LoadingState />;
-  return <DocumentWorkspace key={`${id}-${data.invoice?.updated_at}-${data.invoice?.status}-${data.invoice?.amount_paid}`} data={data} initialJob={job.data} back={back} refresh={refetch} />;
+  return <DocumentWorkspace key={`${id}-${data.invoice?.updated_at}-${data.invoice?.status}-${data.invoice?.amount_paid}`}
+    data={data} initialJob={job.data} back={back} refresh={refetch} editing={editing} setEditing={setEditing} />;
 }
 
-function DocumentWorkspace({ data, initialJob, back, refresh }: {data:BillingData;initialJob?:JobWorkspace;back:string;refresh:()=>void}) {
+function DocumentWorkspace({ data, initialJob, back, refresh, editing, setEditing }: {
+  data: BillingData; initialJob?: JobWorkspace; back: string; refresh: () => void;
+  editing: boolean; setEditing: (value: boolean) => void;
+}) {
   const { invoice, company, clients, jobs, taxes, payments, history } = data;
   const { canWrite, canRead } = usePermissions();
   const writable = canWrite('invoices');
@@ -57,7 +65,6 @@ function DocumentWorkspace({ data, initialJob, back, refresh }: {data:BillingDat
     due_date:dueOn(dayKey(), initialClient?.payment_terms ?? company.default_payment_terms ?? 14),status:'draft',
   });
   const [lines,setLines] = useState<Line[]>(() => invoice ? data.lines : initialJob ? workLines(initialJob,tax) : []);
-  const [editing,setEditing] = useState(!invoice);
   const [preview,setPreview] = useState(false);
   const [dialog,setDialog] = useState('');
   const [recipient,setRecipient] = useState('');

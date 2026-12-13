@@ -6,6 +6,8 @@ export default defineConfig({
     globals: true,
     include: ['server/**/*.test.ts'],
     isolate: true,
+    // Fresh SQLite databases and password hashing can take longer on ARM boards.
+    hookTimeout: 30_000,
     testTimeout: 20000,
   },
 });

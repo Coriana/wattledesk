@@ -5,6 +5,7 @@ import { format, subMonths } from 'date-fns';
 import { ArrowRight, BriefcaseBusiness, CheckCircle2, ChevronRight, CircleAlert, Clock3, FileText, Landmark, Package, RefreshCw, Wallet } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import CashFlow from '@/components/dashboard/CashFlow';
+import QuickLists from '@/components/dashboard/QuickLists';
 import { EmptyState, ErrorState, LoadingState, Metric, PageHeader } from '@/components/shared/Workspace';
 import { SetupWizard, type SetupDefaults } from '@/components/setup/SetupWizard';
 import { useWorkspace } from '@/hooks/useWorkspace';
@@ -16,9 +17,10 @@ import { supabase } from '@/integrations/supabase/client';
 import { dayKey, displayDate, humanize } from '@/lib/formatting';
 import { cn } from '@/lib/utils';
 import type { Monthly } from '@/components/dashboard/CashFlow';
+import type { QuickListData } from '@/components/dashboard/QuickLists';
 import type { LucideIcon } from 'lucide-react';
 
-interface Snapshot {
+interface Snapshot extends QuickListData {
   setup?: SetupDefaults;
   invoices?: { count: number; outstanding: number; overdue: number; late: number };
   received?: Monthly[];
@@ -29,7 +31,9 @@ interface Snapshot {
   stock?: { low: number };
   issues?: { open: number; critical: number };
   banking?: { id: string; name: string; balance: number; unmatched: number }[];
-  activity?: { id: string; action: string; entity_name: string; entity_type: string; created_at: string }[];
+  topJobs?: { id: string; name: string; job_number: string; revenue: number }[];
+  activityTypes?: { entity_type: string }[];
+  activity?: { id: string; action: string; entity_name: string; entity_type: string; created_at: string; actor: string; system: number }[];
 }
 
 function Attention({ count, icon: Icon, title, href, urgent }: { count?: number; icon: LucideIcon; title: string; href: string; urgent?: boolean }) {
@@ -43,16 +47,20 @@ function Attention({ count, icon: Icon, title, href, urgent }: { count?: number;
 
 export default function Dashboard() {
   const { user } = useAuth();
-  const { role, canWrite, canRead } = usePermissions();
+  const { permissions, canWrite, canRead } = usePermissions();
   const { formatCurrency, refetch: refreshBrand } = useBranding();
   const { recent } = useWorkspace();
   const { toast } = useToast();
   const [generating, setGenerating] = useState(false);
+  const [activityType, setActivityType] = useState('');
   const today = dayKey();
-  const { data, error, refetch, isFetching } = useQuery<Snapshot>({
-    queryKey: ['today', user.id, role?.id, today],
+  const { data, error, refetch, isFetching, isPlaceholderData } = useQuery<Snapshot>({
+    queryKey: ['today', user.id, permissions, today, activityType],
+    // Keep the rest of Today in place while changing the activity filter.
+    placeholderData: (previous, query) => query?.queryKey[1] === user.id && query.queryKey[2] === permissions
+      ? previous : undefined,
     queryFn: async () => {
-      const result = await supabase.functions.invoke('workspace/today', { body: { today } });
+      const result = await supabase.functions.invoke('workspace/today', { body: { today, activityType } });
       if (result.error) throw new Error(result.error.message);
       return result.data;
     },
@@ -88,6 +96,7 @@ export default function Dashboard() {
     <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.65fr)_minmax(320px,1fr)]">
       <div className="order-2 min-w-0 space-y-5 xl:order-1">
         {(received || spent) && <CashFlow received={received} spent={spent} />}
+        <QuickLists data={data} formatCurrency={formatCurrency} />
         {upcoming && <section className="panel">
           <div className="panel-heading"><h2 className="section-title">Active jobs</h2><Link className="quiet-link flex items-center gap-1 text-xs" to="/jobs?status=active">All jobs <ArrowRight className="size-4" /></Link></div>
           {!upcoming.length && <EmptyState title="No active jobs" icon={BriefcaseBusiness}>{canWrite('jobs') && <Link to="/jobs/new" className="quiet-link">Create a job</Link>}</EmptyState>}
@@ -100,9 +109,43 @@ export default function Dashboard() {
             {canWrite('jobs') && <Button variant="outline" size="sm" asChild><Link to={`/jobs/${job.id}?tab=time&add=time`}>Log time</Link></Button>}
           </div>)}
         </section>}
-        {activity && <section className="panel"><div className="panel-heading"><h2 className="section-title">Recent activity</h2><Link className="quiet-link text-xs" to="/activity-log">Activity log</Link></div>
+        {data.topJobs?.length > 0 && <section className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2 className="section-title">Top jobs by revenue</h2>
+              <p className="text-xs text-muted-foreground">Active jobs ranked by amount paid on issued invoices</p>
+            </div>
+            <Link className="quiet-link shrink-0 text-xs" to="/jobs?status=active">All active jobs</Link>
+          </div>
+          {data.topJobs.map(job => <Link key={job.id} to={`/jobs/${job.id}`} className="flex items-center gap-3 border-t px-5 py-3 hover:bg-muted/60">
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-medium">{job.name}</span>
+              <span className="block text-xs text-muted-foreground">{job.job_number}</span>
+            </span>
+            <span className="money text-sm font-medium">{formatCurrency(job.revenue)}</span>
+          </Link>)}
+        </section>}
+        {activity && <section className="panel" aria-busy={isPlaceholderData}>
+          <div className="panel-heading flex-wrap gap-2">
+            <h2 className="section-title">Recent activity</h2>
+            <div className="flex items-center gap-3">
+              <label className="sr-only" htmlFor="activity-type">Filter activity by record type</label>
+              <select id="activity-type" value={activityType} onChange={e => setActivityType(e.target.value)} className="max-w-40 rounded-md border bg-background px-2 py-1 text-xs">
+                <option value="">All records</option>
+                {data.activityTypes?.map(type => <option key={type.entity_type} value={type.entity_type}>{humanize(type.entity_type)}</option>)}
+              </select>
+              <Link className="quiet-link text-xs" to="/activity-log">Activity log</Link>
+            </div>
+          </div>
           {!activity.length && <EmptyState title="No activity yet" />}
-          {activity.map(a => <div key={a.id} className="flex items-center gap-3 border-t px-5 py-3 text-[13px]"><span className="size-1.5 rounded-full bg-primary" /><span className="flex-1 truncate">{humanize(a.action)} · {a.entity_name || humanize(a.entity_type)}</span><time className="text-xs text-muted-foreground">{displayDate(a.created_at, 'd MMM, HH:mm')}</time></div>)}
+          {activity.map(a => <div key={a.id} className={cn('flex items-center gap-3 border-t px-5 py-3 text-[13px]', isPlaceholderData && 'opacity-50')}>
+            <span className="size-1.5 rounded-full bg-primary" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{humanize(a.action)} · {a.entity_name || humanize(a.entity_type)}</span>
+              <span className="block truncate text-xs text-muted-foreground">{a.system ? 'System' : a.actor} · {humanize(a.entity_type)}</span>
+            </span>
+            <time className="shrink-0 text-xs text-muted-foreground">{displayDate(a.created_at, 'd MMM, HH:mm')}</time>
+          </div>)}
         </section>}
       </div>
       <div className="order-1 min-w-0 space-y-5 xl:order-2">
@@ -131,7 +174,10 @@ export default function Dashboard() {
           {!recurring.length && <p className="px-5 pb-3 text-muted-foreground">No recurring jobs scheduled.</p>}
           {canWrite('invoices') && <div className="border-t p-4"><Button className="w-full" variant="outline" disabled={generating} onClick={generate}><RefreshCw className={cn(generating && 'animate-spin')} />Generate due invoices</Button></div>}
         </section>}
-        {canRead('reports') && <div className="flex flex-wrap gap-3 text-xs"><Link to="/reports?report=ar" className="quiet-link">Aged receivables →</Link><Link to="/reports?report=jobpl" className="quiet-link">Job profitability →</Link></div>}
+        {canRead('reports') && invoices && <div className="flex flex-wrap gap-3 text-xs">
+          <Link to="/reports?report=ar" className="quiet-link">Aged receivables →</Link>
+          {jobs && canRead('expenses') && canRead('inventory') && <Link to="/reports?report=jobpl" className="quiet-link">Job profitability →</Link>}
+        </div>}
       </div>
     </div>
   </div>;

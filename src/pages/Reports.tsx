@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/components/shared/Workspace';
 import { usePreference } from '@/hooks/usePreference';
+import { useReportRange } from '@/hooks/useReportRange';
 import { usePermissions } from '@/contexts/PermissionContext';
 import { dayKey, humanize } from '@/lib/formatting';
 import { 
@@ -45,7 +46,7 @@ interface ReportCard {
 
 const reports: ReportCard[] = [
   // Financial
-  { id: 'pl', name: 'Profit & Loss', description: 'Income, expenses, purchases, and net profit for a date range', icon: <DollarSign className="h-5 w-5" />, category: 'financial' },
+  { id: 'pl', name: 'Profit & Loss', description: 'Accrual or cash-received income, expenses, purchases, and net profit for a date range', icon: <DollarSign className="h-5 w-5" />, category: 'financial' },
   { id: 'jobpl', name: 'Job Profitability', description: 'Revenue vs costs breakdown by job with drill-down', icon: <Briefcase className="h-5 w-5" />, category: 'financial' },
   { id: 'ar', name: 'Aged Receivables', description: 'Outstanding invoices grouped by age', icon: <Clock className="h-5 w-5" />, category: 'financial' },
   { id: 'vendor-spend', name: 'Spending by Vendor', description: 'Total purchases breakdown by vendor', icon: <Building2 className="h-5 w-5" />, category: 'financial' },
@@ -76,16 +77,25 @@ export default function Reports() {
   const [params,setParams] = useSearchParams();
   const [query,setQuery] = useState('');
   const [saved,setSaved] = usePreference<string[]>('reports',[]);
+  const { startDate, endDate } = useReportRange();
   const { canRead } = usePermissions();
   const requirements = {
-    pl:['invoices','expenses','purchases'],jobpl:['jobs','invoices','inventory','expenses'],ar:['invoices'],
+    pl:['reports','invoices','expenses','purchases'],jobpl:['reports','jobs','invoices','inventory','expenses'],ar:['invoices'],
     'vendor-spend':['purchases'],'gst-summary':['invoices','purchases'],'revenue-client':['invoices','clients'],
     'invoice-summary':['invoices'],'time-job':['jobs'],'inventory-valuation':['inventory'],'asset-register':['assets'],'bank-reconciliation':['banking'],
   };
   const allowed = reports.filter(r=>requirements[r.id].every(resource=>canRead(resource)));
   const report = allowed.find(r=>r.id===params.get('report'));
   const selectedReport = report?.id;
-  const bookmark = params.toString();
+  const bookmarkParams = new URLSearchParams(params);
+  if (selectedReport === 'pl') {
+    bookmarkParams.set('from', startDate);
+    bookmarkParams.set('to', endDate);
+    if (bookmarkParams.get('basis') !== 'cash') bookmarkParams.delete('basis');
+    bookmarkParams.sort();
+  }
+  const bookmark = bookmarkParams.toString();
+  const activeBookmark = saved.find(view => view === bookmark || view === params.toString());
   const ranged = !['ar','jobpl','inventory-valuation','asset-register'].includes(selectedReport);
   const renderReport = () => {
     switch (selectedReport) {
@@ -121,14 +131,16 @@ export default function Reports() {
       <div className="space-y-6">
         <Link className="quiet-link print:hidden" to="/reports">← Reports</Link>
         <PageHeader title={report.name} description={report.description}>
-          <Button variant="outline" onClick={()=>setSaved(saved.includes(bookmark)?saved.filter(v=>v!==bookmark):[...saved,bookmark])}><Bookmark />{saved.includes(bookmark)?'Remove bookmark':'Bookmark'}</Button>
+          <Button variant="outline" onClick={() => setSaved(activeBookmark ? saved.filter(view => view !== activeBookmark) : [...saved, bookmark])}>
+            <Bookmark />{activeBookmark ? 'Remove bookmark' : 'Bookmark'}
+          </Button>
           <Button variant="outline" onClick={()=>window.print()}><Printer />Print</Button>
         </PageHeader>
         {ranged && <div className="flex flex-wrap gap-2 print:hidden">
           {Object.entries({'Month to date':startOfMonth,'Quarter to date':startOfQuarter,'Year to date':startOfYear}).map(([name,start])=>
             <Button key={name} variant="outline" size="sm" onClick={()=>setParams({...Object.fromEntries(params),from:dayKey(start(new Date())),to:dayKey()})}>{name}</Button>)}
         </div>}
-        <div key={`${selectedReport}:${params.get('from')}:${params.get('to')}`} className="report-body">{renderReport()}</div>
+        <div key={selectedReport === 'pl' ? 'pl' : `${selectedReport}:${params.get('from')}:${params.get('to')}`} className="report-body">{renderReport()}</div>
       </div>
     );
   }
@@ -142,7 +154,8 @@ export default function Reports() {
         const p = new URLSearchParams(view);
         const r = allowed.find(i=>i.id===p.get('report'));
         const status = p.get('status');
-        const label = [r?.name, status && humanize(status), p.get('type'), p.get('from'), p.get('to')].filter(Boolean).join(' · ');
+        const basis = r?.id === 'pl' ? (p.get('basis') === 'cash' ? 'Cash received' : 'Accrual') : '';
+        const label = [r?.name, basis, status && humanize(status), p.get('type'), p.get('from'), p.get('to')].filter(Boolean).join(' · ');
         return r && <Button key={view} variant="outline" className="h-auto whitespace-normal text-left" asChild>
           <Link to={`?${view}`}><Star />{label}</Link>
         </Button>;

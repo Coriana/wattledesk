@@ -1,6 +1,5 @@
 import { Suspense, useCallback, useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
 import { useTheme } from 'next-themes';
 import { BriefcaseBusiness, ChevronRight, Keyboard, LogOut, Menu, Monitor, Moon, Plus, Search, Sun, SunMedium, UserRound } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -23,7 +22,6 @@ export default function AppLayout() {
   const { role, canRead, canWrite, isOwner } = usePermissions();
   const { branding } = useBranding();
   const { theme, setTheme } = useTheme();
-  const query = useQueryClient();
   const { pathname } = useLocation();
   const [collapsed, setCollapsed] = usePreference('collapsed', false);
   const [compact, setCompact] = usePreference('compact', false);
@@ -32,7 +30,11 @@ export default function AppLayout() {
   const [menu, setMenu] = useState(false);
   const [search, setSearch] = useState(false);
   const current = destinationFor(pathname);
-  const items = destinations.filter(i => (!i.resource || canRead(i.resource)) && (isOwner || !['/roles','/api-keys'].includes(i.href)));
+  const items = destinations.filter(item => {
+    if (item.href === '/payments') return canRead('payments') || canRead('purchases');
+    if (!isOwner && ['/roles', '/api-keys'].includes(item.href)) return false;
+    return !item.resource || canRead(item.resource);
+  });
   const actions = items.filter(i => i.create && canWrite(i.resource)).map(i => ({ href: i.href + '/new', name: i.create }));
   const isNew = pathname.endsWith('/new');
   const allowed = items.includes(current) && (!isNew || canWrite(current.resource));
@@ -113,7 +115,7 @@ export default function AppLayout() {
           </DropdownMenuRadioGroup>
           <DropdownMenuCheckboxItem checked={compact} onCheckedChange={setCompact}>Compact tables</DropdownMenuCheckboxItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={async () => { await signOut(); query.clear(); }}><LogOut />Sign out</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => void signOut()}><LogOut />Sign out</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
     </header>

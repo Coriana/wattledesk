@@ -184,7 +184,7 @@ export default function VendorSpendReport() {
               <BarChart data={chartData} layout="vertical" margin={{right:30}}>
                 <XAxis type="number" tickFormatter={(value) => formatCurrency(value)} minTickGap={20} />
                 <YAxis type="category" dataKey="name" width={105} />
-                <Tooltip content={<ChartTooltipContent formatter={value=>formatCurrency(Number(value))} />} />
+                <Tooltip cursor={{ fill: 'hsl(var(--muted))' }} content={<ChartTooltipContent formatter={value=>formatCurrency(Number(value))} />} />
                 <Bar dataKey="spend" fill="var(--color-spend)" radius={4} maxBarSize={28} />
               </BarChart>
             </ChartContainer>

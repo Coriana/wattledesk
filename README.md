@@ -99,9 +99,12 @@ npm run build:dev     # Development build
 npm run lint          # ESLint
 npm run typecheck     # Check server types
 npm run test:run      # Run the server integration suite with Vitest
+npm run test:browser  # Exercise the built frontend in Chrome (see below)
 npm run preview       # Preview production build
 npm run db:reset      # Reset SQLite database
 ```
+
+For browser tests, build with `VITE_API_URL=/api npm run build` and run `npm run test:browser`. The suite uses Chrome, or set `CHROME_BIN` to a Chromium executable. It serves `dist/` on a random loopback port with a temporary SQLite database and no outgoing email.
 
 ## Email setup (optional)
 
@@ -112,6 +115,13 @@ To send invoices and team invites via email, configure SMTP in `.env.local`:
 - If SMTP is not configured, email features will show warnings but the app will still work
 
 ## Features
+
+### Everyday workflows
+
+- **Today:** Open the invoices, issues and low-stock previews, review top active jobs by amount paid, or narrow recent activity by record type.
+- **Search:** Use Ctrl+K (⌘K on Mac) or **Search** on mobile. Partial names and numbers work, including a client's name to find their invoices.
+- **Invoices:** Select up to 100 across pages for a combined PDF, CSV, bulk email or draft status changes. **Select page** only toggles the visible page. Changing filters or search starts a new selection.
+- **Payments:** Income and net reflect money received, excluding transfers of existing client credit. When recording a receipt, review the suggested credit and cash amounts; enter zero credit to skip it.
 
 ### Activity Logging
 
@@ -135,8 +145,8 @@ Programmatic access for integrations and AI tools:
 ### Reports
 
 11 built-in reports accessible from `/reports`:
-- **P&L Report** - Profit and loss statement
-- **Job Profitability** - Revenue vs costs per job
+- **Profit & Loss** - Accrual by invoice issue date or cash received by payment date. Both views exclude sales tax and count purchase allocations once. Bookmarks and CSV exports include the basis and dates.
+- **Job Profitability** - Client, status, net invoiced revenue, write-offs, labour, expenses, purchases, materials, profit and margin per job
 - **Aged Receivables** - Outstanding invoices by age
 - **Revenue by Client** - Client-wise revenue breakdown
 - **Invoice Summary** - Invoice status overview

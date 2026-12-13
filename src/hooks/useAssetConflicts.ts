@@ -48,6 +48,7 @@ export function useAssetConflicts(currentJobId?: string): ConflictResult {
   ): AssetConflict | null => {
     const start = new Date(startDate);
     const end = endDate ? new Date(endDate) : null;
+    let warning: AssetConflict | null = null;
 
     for (const rental of allRentals) {
       // Skip if same job_asset being edited
@@ -70,7 +71,7 @@ export function useAssetConflicts(currentJobId?: string): ConflictResult {
       if (hasOverlap) {
         // Prospect job = warning only (can be overridden)
         if (jobStatus === 'prospect') {
-          return {
+          warning = {
             assetId,
             conflictType: 'warning',
             message: `Asset is potentially booked for prospect job "${jobName}" during this period.`,
@@ -78,6 +79,8 @@ export function useAssetConflicts(currentJobId?: string): ConflictResult {
             conflictingJobName: jobName,
             conflictingJobStatus: jobStatus,
           };
+          // A later confirmed booking must take priority over this warning.
+          continue;
         }
 
         // Any other job status (active, complete, on_hold, archived) with overlap = blocked
@@ -104,7 +107,7 @@ export function useAssetConflicts(currentJobId?: string): ConflictResult {
       }
     }
 
-    return null;
+    return warning;
   };
 
   // Get all conflicts for assets assigned to current job

@@ -15,7 +15,7 @@ export default function Issues() {
     onSuccess:()=>toast({title:'Issues updated'}),
     onError:err=>toast({title:'Could not update issues',description:err.message,variant:'destructive'}),
   });
-  return <Directory resource="issues" description="Triage requests by severity, due date and progress." initialSort="-created_at"
+  return <Directory resource="issues" selectionLimit={100} description="Triage requests by severity, due date and progress." initialSort="-created_at"
     columns={[['title','Issue'],['client','Client'],['severity','Severity','badge'],['status','Status','badge'],['due_date','Due','date'],['notes','Notes','number'],['created_at','Logged','date']]}
     filters={{status:{'open|in_progress':'Unresolved',open:'Open',in_progress:'In progress',resolved:'Resolved',closed:'Closed'},severity:{critical:'Critical',high:'High',medium:'Medium',low:'Low'}}}
     additionalFilters={['client','vendor_id']} empty="Log an issue and link it to a job or asset."

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
-import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
+import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query';
+import { functionalUpdate, getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { ArrowDown, ArrowUp, ArrowUpDown, Bookmark, Check, ChevronLeft, ChevronRight, Columns3, Download, Eye, Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -32,6 +32,7 @@ interface Props {
   initialSort?: string;
   empty?: ReactNode;
   bulk?: (rows: RecordRow[], refresh: () => void) => ReactNode;
+  selectionLimit?: number;
   rowActions?: (row: RecordRow) => ReactNode;
   recordPath?: (row: RecordRow) => string;
 }
@@ -49,18 +50,19 @@ async function fetchPage(body: object): Promise<Page> {
   return result.data;
 }
 
-export default function RecordTable({ resource, columns, filters = {}, additionalFilters = [], summary, initialSort = 'name', empty, bulk, rowActions, recordPath }: Props) {
+export default function RecordTable({ resource, columns, filters = {}, additionalFilters = [], summary, initialSort = 'name', empty, bulk, selectionLimit, rowActions, recordPath }: Props) {
   const [params, setParams] = useSearchParams();
   const { pathname, search: query } = useLocation();
   const { formatCurrency } = useBranding();
-  const { canWrite } = usePermissions();
+  const { canWrite, permissions } = usePermissions();
+  const cache = useQueryClient();
   const destination = destinationFor(pathname);
   const { user } = useAuth();
   const { toast } = useToast();
   const [views, saveViews] = usePreference<string[]>(resource + ':views', []);
   const [visibility, saveVisibility] = usePreference<Record<string, boolean>>(resource + ':columns', {});
   const [preview, setPreview] = useState<RecordRow>();
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState(() => new Map<string, RecordRow>());
   const [exporting, setExporting] = useState(false);
   const q = params.get('q') || '';
   const [search, setSearch] = useState(q);
@@ -72,7 +74,7 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
   const applied = Object.fromEntries([...Object.keys(filters), ...additionalFilters].filter(k => params.get(k)).map(k => [k, params.get(k)]));
   const request = { resource, search: q, filters: applied, sort, descending, offset: (page-1)*limit, limit };
   const { data, error, refetch, isLoading } = useQuery({
-    queryKey: ['list', user.id, request],
+    queryKey: ['list', user.id, request, permissions],
     queryFn: () => fetchPage(request),
   });
   const update = useCallback((key: string, value: string) => {
@@ -87,7 +89,21 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
     const timer = setTimeout(() => update('q', search), 250);
     return () => clearTimeout(timer);
   }, [search, q, update]);
-  useEffect(() => { setSelected({}); }, [query]);
+  // The table only knows about the current server page. Keep the records behind
+  // selected IDs for bulk actions and CSV, scoped to the current result set.
+  const scope = hashKey([user.id, permissions, resource, q, applied]);
+  useEffect(() => { setSelected(new Map()); }, [scope]);
+  useEffect(() => {
+    if (!data) return;
+    setSelected(previous => {
+      const changed = data.rows.filter(row => previous.has(row.id) && previous.get(row.id) !== row);
+      if (!changed.length) return previous;
+      const next = new Map(previous);
+      for (const row of changed) next.set(row.id, row);
+      return next;
+    });
+  }, [data]);
+  const pageSelection = Object.fromEntries((data?.rows ?? []).filter(row => selected.has(row.id)).map(row => [row.id, true]));
   const table = useReactTable({
     data: data?.rows ?? [],
     columns: columns.map(([field, label], index) => ({ id: field, accessorKey: field, header: label, enableHiding: index > 0, minSize: 100, size: index ? 132 : 240 })),
@@ -95,11 +111,31 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
     getRowId: row => row.id,
     manualSorting: true,
     manualPagination: true,
-    state: { columnVisibility: visibility, rowSelection: selected },
-    onRowSelectionChange: setSelected,
+    state: { columnVisibility: visibility, rowSelection: pageSelection },
+    onRowSelectionChange: updater => {
+      const checked = functionalUpdate(updater, pageSelection);
+      const next = new Map(selected);
+      for (const row of data.rows) {
+        if (checked[row.id]) next.set(row.id, row);
+        else next.delete(row.id);
+      }
+      if (selectionLimit && next.size > selectionLimit) {
+        toast({ title: `Select up to ${selectionLimit} ${resource} at a time`, description: 'Deselect some records or choose individual rows.' });
+        return;
+      }
+      setSelected(next);
+    },
     onColumnVisibilityChange: updater => saveVisibility(typeof updater === 'function' ? updater(visibility) : updater),
   });
-  const chosen = table.getSelectedRowModel().rows.map(row => row.original);
+  const chosen = Array.from(selected.values());
+  const otherPages = chosen.length - Object.keys(pageSelection).length;
+  const pageCheckbox = <Checkbox aria-label="Select page"
+    checked={table.getIsSomePageRowsSelected() ? 'indeterminate' : table.getIsAllPageRowsSelected()}
+    onCheckedChange={value => table.toggleAllPageRowsSelected(value === true)} />;
+  function refresh() {
+    setSelected(new Map());
+    void cache.invalidateQueries({ queryKey: ['list', user.id, { resource }] });
+  }
   const visible = columns.filter(([field]) => visibility[field] !== false);
   const first = columns[0][0];
   const dirty = Boolean(q || Object.keys(applied).length);
@@ -179,7 +215,8 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
           <DropdownMenuContent align="end">{table.getAllLeafColumns().map(col => <DropdownMenuCheckboxItem key={col.id} disabled={!col.getCanHide()} checked={col.getIsVisible()} onCheckedChange={col.toggleVisibility}>{String(col.columnDef.header)}</DropdownMenuCheckboxItem>)}</DropdownMenuContent>
         </DropdownMenu>
         <Button size="icon" variant="outline" className="size-9" aria-label="Save view" title="Save view" disabled={saved} onClick={() => saveViews([...views,view])}>{saved ? <Check /> : <Bookmark />}</Button>
-        <Button size="sm" variant="outline" onClick={handleExport} disabled={exporting || total === 0}><Download />{exporting ? 'Exporting…' : 'CSV'}</Button>
+        <Button size="sm" variant="outline" onClick={handleExport} disabled={exporting || total === 0 || !!error}
+          title={chosen.length ? 'Export selected records' : 'Export all matching records'}><Download />{exporting ? 'Exporting…' : 'CSV'}</Button>
       </div>
       {statusCounts && (allStatuses > 0 || applied.status) && <div role="group" aria-label="Filter by status" className="flex flex-wrap gap-2 border-b p-3">
         {Object.entries({ '': 'All', ...filters.status }).map(([value, label]) => {
@@ -190,9 +227,10 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
             aria-pressed={active} onClick={() => update('status', value)}>{label} ({count})</Button>;
         })}
       </div>}
-      {chosen.length > 0 && <div className="flex flex-wrap items-center gap-3 bg-accent px-4 py-2 text-sm">
-        <span>{chosen.length} selected</span>{bulk?.(chosen, () => { setSelected({}); refetch(); })}
-        <Button size="sm" variant="ghost" onClick={() => setSelected({})}>Deselect</Button>
+      {chosen.length > 0 && !error && <div className="flex flex-wrap items-center gap-3 bg-accent px-4 py-2 text-sm">
+        <span role="status">{chosen.length} selected{otherPages > 0 && data && ` · ${otherPages} on other pages`}</span>
+        {bulk?.(chosen, refresh)}
+        <Button size="sm" variant="ghost" onClick={() => setSelected(new Map())}>Deselect all</Button>
       </div>}
       {isLoading ? <LoadingState /> : error ? <ErrorState message={`Couldn't load ${resource}`} retry={refetch} /> : !data?.rows.length ?
         <EmptyState title={dirty ? `No matching ${name.toLowerCase()}` : `No ${name.toLowerCase()} yet`}>
@@ -212,7 +250,7 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
               </colgroup>
               <thead className="sticky top-0 z-10 bg-card">
                 <tr className="border-b">
-                  <th className="w-10 pl-4"><Checkbox aria-label="Select page" checked={table.getIsSomeRowsSelected() ? 'indeterminate' : table.getIsAllRowsSelected()} onCheckedChange={v => table.toggleAllRowsSelected(Boolean(v))} /></th>
+                  <th className="w-10 pl-4">{pageCheckbox}</th>
                   {table.getHeaderGroups()[0].headers.map((header,i) => {
                     const field = header.column.id;
                     const Icon = field !== sort ? ArrowUpDown : descending ? ArrowDown : ArrowUp;
@@ -234,10 +272,13 @@ export default function RecordTable({ resource, columns, filters = {}, additiona
             </table>
           </div>
           <div className="divide-y md:hidden">
-            <select aria-label="Sort records" className="m-3 rounded border bg-card p-2" value={order} onChange={e => update('sort',e.target.value)}>
-              {!visible.some(([field]) => field === sort) && <option value={order}>Newest first</option>}
-              {visible.flatMap(([field,label]) => [<option key={field} value={field}>{label} ↑</option>,<option key={'-'+field} value={'-'+field}>{label} ↓</option>])}
-            </select>
+            <div className="flex items-center justify-between gap-3 px-4 py-2">
+              <label className="flex shrink-0 items-center gap-2 text-xs">{pageCheckbox}Select page</label>
+              <select aria-label="Sort records" className="min-w-0 rounded border bg-card p-2" value={order} onChange={e => update('sort',e.target.value)}>
+                {!visible.some(([field]) => field === sort) && <option value={order}>Newest first</option>}
+                {visible.flatMap(([field,label]) => [<option key={field} value={field}>{label} ↑</option>,<option key={'-'+field} value={'-'+field}>{label} ↓</option>])}
+              </select>
+            </div>
             {table.getRowModel().rows.map(row => <div key={row.id} className="space-y-2 px-4 py-3">
               <div className="flex items-center gap-2"><Checkbox className="!min-h-4" aria-label={`Select ${row.original[first]}`} checked={row.getIsSelected()} onCheckedChange={v => row.toggleSelected(Boolean(v))} />{open(row.original)}
                 <Button className="ml-auto shrink-0" variant="ghost" size="icon" aria-label={`Preview ${row.original[first]}`} onClick={() => setPreview(row.original)}><Eye /></Button>

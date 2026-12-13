@@ -5,6 +5,7 @@ import { addMonths, parseISO, setDate } from 'date-fns';
 import { Pencil, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { useConfirm } from '@/components/ConfirmDialog';
 import { ConfirmDelete, Field, Picker } from '@/components/shared/Editor';
 import { EmptyState, StatusBadge } from '@/components/shared/Workspace';
 import { useAssetConflicts } from '@/hooks/useAssetConflicts';
@@ -20,6 +21,7 @@ import type { Tables } from '@/integrations/supabase/types';
 type Props = { data:JobWorkspace; refresh:()=>void; add:boolean };
 
 export function Materials({ data, refresh, add }: Props) {
+  const confirm = useConfirm();
   const { canWrite } = usePermissions();
   const { toast } = useToast();
   const { formatCurrency } = useBranding();
@@ -41,14 +43,23 @@ export function Materials({ data, refresh, add }: Props) {
     onSuccess: () => {setOpen(false);setItem('');setQty(1);setNotes('');refresh();items.refetch();toast({title:'Stock updated'});},
     onError: err => toast({title:'Could not update stock',description:err.message,variant:'destructive'}),
   });
+  async function handleUseStock() {
+    if (!item || save.isPending) return;
+    if (qty > stock && !await confirm({
+      title: 'Use more stock than is available?',
+      description: `Only ${stock} available. Using ${qty} will leave a negative stock balance.`,
+      confirmLabel: 'Use anyway',
+    })) return;
+    save.mutate(undefined);
+  }
   return <section className="panel">
     <div className="panel-heading"><h2 className="section-title">Materials used</h2>{writable && !open && <Button size="sm" variant="outline" onClick={() => setOpen(true)}><Plus />Use material</Button>}</div>
-    {open && writable && <form className="space-y-4 border-t p-5" onSubmit={e => {e.preventDefault(); save.mutate(undefined);}}>
+    {open && writable && <form className="space-y-4 border-t p-5" onSubmit={e => {e.preventDefault(); void handleUseStock();}}>
       <Picker label="Item" required value={item} options={(items.data || []).map(i => ({id:i.id,name:`${i.name} · ${i.sku} · ${i.current_stock} in stock`}))} onChange={setItem} />
       <Field label="Quantity" type="number" required min="0.01" step="0.01" value={qty} onChange={e => setQty(Number(e.target.value))} />
       <Field label="Notes" value={notes} onChange={e => setNotes(e.target.value)} />
       {item && qty > stock && <p role="alert" className="text-warning">Only {stock} available. Continuing creates negative stock.</p>}
-      <div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button disabled={!item || save.isPending}>{item && qty > stock ? 'Use anyway' : 'Use stock'}</Button></div>
+      <div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button disabled={!item || save.isPending}>Use stock</Button></div>
     </form>}
     {!data.materials.length && !open && <EmptyState title="No materials used" />}
     {data.materials.map(m => <div key={m.id} className="flex flex-wrap items-center gap-3 border-t px-5 py-3">
@@ -61,6 +72,7 @@ export function Materials({ data, refresh, add }: Props) {
 }
 
 export function Equipment({ data, refresh, add }: Props) {
+  const confirm = useConfirm();
   const { job, equipment } = data;
   const { canWrite } = usePermissions();
   const { toast } = useToast();
@@ -96,9 +108,18 @@ export function Equipment({ data, refresh, add }: Props) {
     onSuccess: () => {setDraft(null);refresh();toast({title:'Rental updated'});},
     onError: err => toast({title:'Could not update rental',description:err.message,variant:'destructive'}),
   });
+  async function handleSaveRental() {
+    if (!draft.asset_id || save.isPending || conflict?.conflictType === 'blocked') return;
+    if (conflict && !await confirm({
+      title: 'Asset availability warning',
+      description: conflict.message,
+      confirmLabel: 'Save anyway',
+    })) return;
+    save.mutate(undefined);
+  }
   return <section className="panel">
     <div className="panel-heading"><h2 className="section-title">Equipment rentals</h2>{writable && !draft && <Button variant="outline" size="sm" onClick={() => setDraft(fresh)}><Plus />Add rental</Button>}</div>
-    {draft && writable && <form className="space-y-4 border-t p-5" onSubmit={e => {e.preventDefault();save.mutate(undefined);}}>
+    {draft && writable && <form className="space-y-4 border-t p-5" onSubmit={e => {e.preventDefault();void handleSaveRental();}}>
       {!draft.id && <Picker label="Asset" required options={available.map(a => ({id:a.id,name:`${a.name} · ${a.asset_tag}`}))} value={draft.asset_id} onChange={asset_id => {
         const asset = assets.find(a => a.id === asset_id);
         setDraft({...draft,asset_id,rental_rate:asset?.default_rental_rate,billing_frequency:asset?.default_billing_frequency || 'monthly'});
@@ -115,7 +136,7 @@ export function Equipment({ data, refresh, add }: Props) {
         <label className="flex items-center gap-2"><Switch checked={Boolean(draft.is_active)} onCheckedChange={is_active => setDraft({...draft,is_active})} />Active</label>
       </div>
       {conflict && <p className="text-warning">{conflict.message}</p>}
-      <div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setDraft(null)}>Cancel</Button><Button disabled={!draft.asset_id || save.isPending || conflict?.conflictType==='blocked'}>{conflict ? 'Save anyway' : 'Save rental'}</Button></div>
+      <div className="flex gap-2"><Button type="button" variant="outline" onClick={() => setDraft(null)}>Cancel</Button><Button disabled={!draft.asset_id || save.isPending || conflict?.conflictType==='blocked'}>Save rental</Button></div>
     </form>}
     {!equipment.length && !draft && <EmptyState title="No equipment rented" />}
     {equipment.map(r => <div key={r.id} className="flex flex-wrap items-center gap-3 border-t px-5 py-3">

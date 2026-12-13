@@ -30,14 +30,18 @@ jobs:
 
       - name: Build frontend
         run: npm run build
+        env:
+          VITE_API_URL: /api
+
+      - name: Browser workflows
+        run: npm run test:browser
 
       - name: Lint (informational - repo has pre-existing lint issues)
         run: npm run lint
         continue-on-error: true
 
-      - name: Typecheck frontend (informational - unverified)
+      - name: Typecheck frontend
         run: npx tsc --noEmit -p tsconfig.app.json
-        continue-on-error: true
 
   docker:
     runs-on: ubuntu-latest

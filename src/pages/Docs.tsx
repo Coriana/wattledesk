@@ -28,7 +28,7 @@ const docSections: DocSection[] = [
       {
         id: 'welcome',
         title: 'From a new client to a paid job',
-        content: `Start on **Today**. Select a total to see the records behind it, or press **Ctrl K** (⌘ K on Mac) to search.
+        content: `Start on **Today**. Use **Quick review** for outstanding invoices, open issues and low stock. Select a total to see all the records behind it. Press **Ctrl K** (⌘ K on Mac) or tap **Search** on a phone. Try part of a name or invoice number, or a client's name to find their invoices.
 
 1. Choose **Create → New client** and enter contact and billing details.
 2. Open the client, choose **New job** and set a rate. Log billable time and expenses on the job.
@@ -185,13 +185,16 @@ Use tags to categorize and filter jobs (e.g., "Website", "Support", "Consulting"
 - **Written off** - Remaining debt removed from receivables
 
 **Recording Payments:**
-1. Open the invoice
-2. Click "Record Payment"
-3. Enter amount, date, and method
-4. Payment is applied automatically
+1. Choose **Record payment** on an issued invoice or **Receive payment** on Payments.
+2. Check the suggested client credit. Reduce it or enter 0 to keep the credit for later.
+3. Check **Amount received** against the actual deposit. Enter 0 if you’re only applying credit.
+4. Check the date, method and deposit account before confirming.
 
-**Payment Methods:**
-Track payments by method (Bank Transfer, Cash, Card, etc.) for reconciliation.`,
+**Payments totals:**
+Income counts money received, excluding transfers of existing credit. Expenses are vendor payments, including tax. Net is the difference. These all-time totals cover every page and are independent of list filters.
+
+**Bulk invoices:**
+Select up to 100 invoices across pages. **Select page** toggles only the current page. Use **Download PDF** for one combined file, **Email** for issued invoices or **Mark drafts sent** for drafts you delivered yourself. Changing the search or filters clears the selection.`,
       },
       {
         id: 'banking',
@@ -297,17 +300,17 @@ Track which articles successfully resolve issues.`,
         content: `Gain insights with built-in reports.
 
 **Available Reports:**
-- **Profit & Loss** - Income vs expenses
+- **Profit & Loss** - Accrual uses the invoice issue date. Cash received uses payment dates and excludes transfers of client credit. Both exclude invoice tax, and count a purchase only once.
 - **Revenue by Client** - Who pays the most
 - **Aged Receivables** - Outstanding invoices
-- **Job Profitability** - Margin per job
+- **Job Profitability** - Compare invoiced revenue, write-offs, labour, expenses, purchases and materials by client and job
 - **Time by Job** - Hours worked
 - **GST Summary** - Tax collected/paid
 - **Inventory Valuation** - Stock worth
 - **Asset Register** - All assets
 
 **Filtering:**
-Most reports support date ranges and additional filters.`,
+Most reports support date ranges and additional filters. Use **Bookmark** to save a view. Profit & Loss bookmarks include the selected dates and accounting basis.`,
       },
       {
         id: 'team',
@@ -361,9 +364,9 @@ If you're already signed in, open your avatar and choose **My profile** to chang
 2. Click **Add member**
 3. Enter their email address
 4. Select their role (determines permissions)
-5. Enable **Send an email invitation** and click **Send invitation**
+5. Enable **Invite with a link** and click **Create invitation**
 
-Invitations require email configuration and expire after 48 hours. You can also set an initial password with **Create member**.
+Copy and share the link directly. It expires after 72 hours. If SMTP is configured, the link is also emailed. You can instead set an initial password with **Create member**.
 
 **Permissions:**
 Team members can only see what their role allows. Configure roles in **Roles** settings.`,
@@ -376,8 +379,8 @@ Team members can only see what their role allows. Configure roles in **Roles** s
 **Exporting:**
 1. Go to the list (Clients, Jobs, Invoices, etc.)
 2. Apply any filters you want
-3. Click the **Export** button
-4. Choose format (CSV or PDF)
+3. Select rows, or leave them unchecked to include **all matching records**.
+4. Choose **CSV** to download the visible columns. For invoices, select rows and choose **Download PDF** for a combined document.
 
 **Available Exports:**
 - Client list
@@ -388,7 +391,7 @@ Team members can only see what their role allows. Configure roles in **Roles** s
 - Asset register
 
 **Reports:**
-Reports can also be exported to PDF for sharing.`,
+Use **Export CSV** on a report or choose **Print** to save a PDF through your browser.`,
       },
       {
         id: 'invoice-numbering',

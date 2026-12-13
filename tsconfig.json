@@ -4,6 +4,7 @@
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
+      "@/shared/*": ["./server/shared/*"],
       "@/*": ["./src/*"]
     },
     "noImplicitAny": false,

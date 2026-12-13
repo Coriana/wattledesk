@@ -4,6 +4,7 @@
  */
 
 import { toast } from 'sonner';
+import { invalidateCachedViews } from '@/lib/queryClient';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
 
@@ -296,6 +297,7 @@ class QueryBuilder<T = any> {
         return { data: null, error: { message: errorData.error || response.statusText } };
       }
 
+      if (this.method !== 'GET') invalidateCachedViews();
       if (this.method === 'DELETE') {
         return { data: null, error: null };
       }
@@ -622,7 +624,13 @@ async function rpc<T = any>(fn: string, params?: Record<string, any>): Promise<A
   }
 }
 
-// Edge function caller
+// The functions API uses POST for both reads and mutations.
+const writeFunctions = new Set([
+  'generate-job-invoices', 'workspace/adjust-stock', 'workspace/article-view',
+  'workspace/invoice-status', 'workspace/material', 'workspace/purchase', 'workspace/receive',
+  'workspace/reconcile', 'workspace/save-invoice', 'workspace/setup', 'workspace/statement-import',
+]);
+
 const functions = {
   async invoke(name: string, options?: { body?: any }) {
     try {
@@ -637,6 +645,9 @@ const functions = {
         return { data: null, error: { message: error.error || response.statusText } };
       }
 
+      if (writeFunctions.has(name) || (name === 'workspace/profile' && options?.body?.profile)) {
+        invalidateCachedViews();
+      }
       const data = await response.json();
       return { data, error: null };
     } catch (error) {

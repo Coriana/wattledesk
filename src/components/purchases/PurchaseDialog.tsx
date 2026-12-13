@@ -43,6 +43,7 @@ export default function PurchaseDialog(props:Props) {
   const {data,error,refetch} = useQuery({
     queryKey:['purchase-options',user.id,purchase?.id],
     gcTime:0,
+    refetchOnWindowFocus:false,
     queryFn:async()=>{
       const [jobs,items,vendors,banks,settings,lines] = await Promise.all([
         canRead('jobs') && canWrite('expenses') ? supabase.from('jobs').select('id,job_number,name').order('name') : null,
@@ -63,7 +64,7 @@ export default function PurchaseDialog(props:Props) {
   });
   return <Dialog open onOpenChange={value=>!value && close()}>
     <DialogContent className="max-w-[min(95vw,40rem)] p-5 sm:p-6">
-      <DialogTitle>{purchase?'Edit purchase':'Make payment'}</DialogTitle>
+      <DialogTitle>{purchase?'Edit purchase':'Pay vendor'}</DialogTitle>
       <DialogDescription>Allocate the payment to business costs, jobs or inventory.</DialogDescription>
       {error ? <ErrorState message={error.message} retry={refetch} /> : !data ? <LoadingState /> : <PurchaseForm {...props} {...data} />}
     </DialogContent>

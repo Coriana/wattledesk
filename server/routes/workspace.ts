@@ -6,6 +6,7 @@ import { authMiddleware, getUserPermission, requirePermission, type AuthRequest 
 import { logActivity } from '../utils/activityLogger.js';
 import { todayLocalDate } from '../utils/dates.js';
 import { previewJobNumber } from '../utils/numbering.js';
+import { loadProfitLoss } from '../utils/profitLoss.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -58,9 +59,9 @@ function lists(read: Set<string>) {
       search:['reference','invoice_number','client','notes','method'],sort:'date',filters:['status','method'],
     },
     purchases: {
-      sql:`SELECT p.*,coalesce(v.name,p.vendor_name) AS vendor,
+      sql:`SELECT p.*,${read.has('vendors') ? 'coalesce(v.name,p.vendor_name)' : 'p.vendor_name'} AS vendor,
         ${read.has('banking') ? "CASE WHEN EXISTS(SELECT 1 FROM bank_transactions t WHERE t.matched_purchase_id=p.id AND t.is_reconciled=1) THEN 'reconciled' ELSE 'pending' END" : 'NULL'} AS status
-        FROM purchases p LEFT JOIN vendors v ON v.id=p.vendor_id`,
+        FROM purchases p ${read.has('vendors') ? 'LEFT JOIN vendors v ON v.id=p.vendor_id' : ''}`,
       search:['reference','vendor','description','notes','payment_method'],sort:'date',filters:['status','vendor_id'],
     },
     issues: {
@@ -237,6 +238,7 @@ router.post('/today', (req: AuthRequest, res) => {
   const one = (sql: string, ...params: string[]) => db.prepare(sql).get(...params);
   const all = (sql: string, ...params: string[]) => db.prepare(sql).all(...params);
   const cash = `coalesce(method,'') != 'credit'`;
+  const activityType = typeof req.body.activityType === 'string' ? req.body.activityType : '';
   const graph = (source: string, amount: string, filter: string) => all(
     `SELECT substr(date,1,7) AS month,sum(${amount}) AS total FROM ${source}
      WHERE ${filter} AND date BETWEEN date(?,'start of month','-11 months') AND ? GROUP BY month`, date, date);
@@ -251,11 +253,21 @@ router.post('/today', (req: AuthRequest, res) => {
       count(*) FILTER (WHERE status='overdue' OR due_date<?) AS late,
       coalesce(sum(total-amount_paid) FILTER (WHERE status='overdue' OR due_date<?),0) AS overdue
       FROM invoices WHERE ${unpaid}`, date, date) : undefined,
+    outstandingInvoices: read.has('invoices') ? all(`SELECT i.id,i.invoice_number,i.due_date,
+      max(i.total-i.amount_paid,0) AS balance,${read.has('clients') ? 'c.name' : 'NULL'} AS client
+      FROM invoices i ${read.has('clients') ? 'LEFT JOIN clients c ON c.id=i.client_id' : ''}
+      WHERE i.${unpaid} ORDER BY i.due_date IS NULL,i.due_date,i.id LIMIT 6`) : undefined,
     received: read.has('payments') ? graph('payments', 'amount', cash) : undefined,
     spent: read.has('purchases') ? graph('purchases', 'total', '1=1') : undefined,
     issues: read.has('issues') ? one(`SELECT count(*) AS open,count(*) FILTER (WHERE severity='critical') AS critical
       FROM issues WHERE status IN ('open','in_progress')`) : undefined,
+    openIssues: read.has('issues') ? all(`SELECT i.id,i.title,i.severity,i.status,${read.has('clients') ? 'c.name' : 'NULL'} AS client
+      FROM issues i ${read.has('clients') ? 'LEFT JOIN clients c ON c.id=i.client_id' : ''}
+      WHERE i.status IN ('open','in_progress')
+      ORDER BY CASE i.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,i.created_at DESC,i.id LIMIT 6`) : undefined,
     stock: read.has('inventory') ? one(`SELECT count(*) AS low FROM items WHERE ${low}`) : undefined,
+    lowStock: read.has('inventory') ? all(`SELECT id,name,sku,coalesce(current_stock,0) AS current_stock,reorder_level
+      FROM items WHERE ${low} ORDER BY current_stock-reorder_level,name,id LIMIT 6`) : undefined,
     banking: read.has('banking') ? all(`SELECT b.id,b.name,b.current_balance AS balance,count(t.id) AS unmatched
       FROM bank_accounts b LEFT JOIN bank_transactions t ON t.bank_account_id=b.id AND t.is_reconciled=0
       WHERE b.is_active=1 GROUP BY b.id ORDER BY unmatched DESC,b.name`) : undefined,
@@ -263,30 +275,85 @@ router.post('/today', (req: AuthRequest, res) => {
       count(*) FILTER (WHERE ready=1) AS ready FROM (${info.jobs.sql})`) : undefined,
     upcoming: read.has('jobs') ? all(`SELECT * FROM (${info.jobs.sql}) WHERE status='active'
       ORDER BY end_date IS NULL,end_date,created_at DESC LIMIT 6`) : undefined,
+    topJobs: read.has('jobs') && read.has('invoices') ? all(`SELECT j.id,j.name,j.job_number,
+      coalesce((SELECT sum(i.amount_paid) FROM invoices i WHERE i.job_id=j.id AND i.status NOT IN ('draft','void')),0) AS revenue
+      FROM jobs j WHERE j.status='active' ORDER BY revenue DESC,j.name COLLATE NOCASE,j.id LIMIT 5`) : undefined,
     recurring: read.has('jobs') ? all(`SELECT id,name,next_invoice_date FROM jobs WHERE is_recurring=1
       AND status='active' AND next_invoice_date IS NOT NULL ORDER BY next_invoice_date LIMIT 4`) : undefined,
-    activity: read.has('settings') ? all(`SELECT id,action,entity_name,entity_type,entity_id,created_at FROM activity_log
-      ORDER BY created_at DESC LIMIT 6`) : undefined,
+    activityTypes: read.has('settings') ? all(`SELECT DISTINCT entity_type FROM activity_log WHERE entity_type IS NOT NULL AND entity_type!='' ORDER BY entity_type`) : undefined,
+    activity: read.has('settings') ? all(`SELECT a.id,a.action,a.entity_name,a.entity_type,a.entity_id,a.created_at,
+      ${read.has('team') ? "coalesce(nullif(p.full_name,''),nullif(p.email,''),'Unknown user')" : "'User'"} AS actor,
+      CASE WHEN a.user_id IS NULL THEN 1 ELSE 0 END AS system
+      FROM activity_log a ${read.has('team') ? 'LEFT JOIN profiles p ON p.id=a.user_id' : ''}
+      ${activityType ? 'WHERE a.entity_type=?' : ''}
+      ORDER BY a.created_at DESC,a.id DESC LIMIT 6`, ...(activityType ? [activityType] : [])) : undefined,
   });
 });
 
-function jobMargins(read:Set<string>, job?:string) {
-  if (!['reports','jobs','invoices','expenses','inventory'].every(resource=>read.has(resource))) return [];
-  // Purchase allocations already appear as job expenses. Count them only once.
-  return getDatabase().prepare(`WITH totals AS (
-    SELECT j.id,j.job_number,j.name,j.status,
+function jobMargins(read: Set<string>, job?: string) {
+  if (!['reports', 'jobs', 'invoices', 'expenses', 'inventory'].every(resource => read.has(resource))) return [];
+  const canReadClients = read.has('clients');
+  const canReadPurchases = read.has('purchases');
+
+  // Allocate before-tax costs using the same cumulative rounding as purchase entry.
+  // Older purchases may have allocations without a matching expense, or a linked
+  // expense containing the original tax-inclusive amount.
+  const purchaseCosts = canReadPurchases ? `
+    allocation_shares AS (
+      SELECT a.*,p.amount AS net,p.total AS gross,
+        sum(a.amount) OVER (PARTITION BY a.purchase_id ORDER BY a.rowid) AS allocated
+      FROM purchase_allocations a JOIN purchases p ON p.id=a.purchase_id
+    ),
+    allocated_job_costs AS (
+      SELECT purchase_id,job_id,
+        sum(coalesce(round(net*round(allocated,2)/nullif(gross,0),2)
+          -round(net*round(allocated-amount,2)/nullif(gross,0),2),amount)) AS cost
+      FROM allocation_shares WHERE allocation_type='job_expense' AND job_id IS NOT NULL
+      GROUP BY purchase_id,job_id
+    ),
+    purchase_costs AS (
+      SELECT job_id,cost FROM allocated_job_costs
+      UNION ALL
+      SELECT e.job_id,e.amount FROM expenses e WHERE e.purchase_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM allocated_job_costs a WHERE a.purchase_id=e.purchase_id AND a.job_id=e.job_id
+        )
+    ),` : '';
+
+  return getDatabase().prepare(`WITH ${purchaseCosts} totals AS (
+    SELECT j.id,j.job_number,j.name,j.status,${canReadClients ? 'c.name' : 'NULL'} AS client_name,
       coalesce((SELECT sum(subtotal) FROM invoices WHERE job_id=j.id AND status NOT IN ('void','draft')),0) AS income,
-      coalesce((SELECT sum(round(subtotal * max(total-amount_paid,0)/nullif(total,0),2)) FROM invoices
+      coalesce((SELECT sum(round(subtotal * max(total-coalesce(amount_paid,0),0)/nullif(total,0),2)) FROM invoices
         WHERE job_id=j.id AND status='written_off'),0) AS bad_debt,
       coalesce((SELECT sum(t.hours * coalesce(p.hourly_rate,0)) FROM timesheets t LEFT JOIN profiles p ON p.id=t.user_id
         WHERE t.job_id=j.id),0) AS labour,
       coalesce((SELECT sum(t.hours) FROM timesheets t LEFT JOIN profiles p ON p.id=t.user_id
         WHERE t.job_id=j.id AND p.hourly_rate IS NULL),0) AS uncosted_hours,
-      coalesce((SELECT sum(amount) FROM expenses WHERE job_id=j.id),0) AS expenses,
+      coalesce((SELECT sum(amount) FROM expenses WHERE job_id=j.id
+        ${canReadPurchases ? 'AND purchase_id IS NULL' : ''}),0) AS expenses,
+      ${canReadPurchases ? 'coalesce((SELECT round(sum(cost),2) FROM purchase_costs WHERE job_id=j.id),0)' : 'NULL'} AS purchases,
       coalesce((SELECT sum(abs(quantity)*unit_cost) FROM inventory_movements WHERE job_id=j.id AND movement_type='consume'),0) AS materials
-    FROM jobs j ${job ? 'WHERE j.id=?' : ''})
-    SELECT *,round(income-bad_debt-labour-expenses-materials,2) AS profit FROM totals ORDER BY income DESC,name`).all(...(job?[job]:[]));
+    FROM jobs j ${canReadClients ? 'LEFT JOIN clients c ON c.id=j.client_id' : ''} ${job ? 'WHERE j.id=?' : ''})
+    SELECT *,round(income-bad_debt-labour-expenses-coalesce(purchases,0)-materials,2) AS profit
+    FROM totals ORDER BY income DESC,name,id`).all(...(job ? [job] : []));
 }
+
+const profitLossInput = z.object({
+  basis: z.enum(['accrual', 'cash']).default('accrual'),
+  from: z.string().date(),
+  to: z.string().date(),
+}).refine(({ from, to }) => from <= to);
+
+router.post('/profit-loss', requirePermission('reports', 'read'), (req: AuthRequest, res) => {
+  const input = profitLossInput.safeParse(req.body);
+  if (!input.success) return void res.status(400).json({ error: 'Choose a valid date range and reporting basis.' });
+  const { from, to, basis } = input.data;
+  const read = access(req);
+  const required = ['invoices', 'expenses', 'purchases'];
+  if (basis === 'cash') required.push('payments');
+  if (!required.every(resource => read.has(resource))) return void res.sendStatus(403);
+  res.json(loadProfitLoss(getDatabase(), read, basis, from, to));
+});
 
 router.post('/profitability',requirePermission('reports','read'),(req:AuthRequest,res)=>{
   res.json(jobMargins(access(req),req.body.id));

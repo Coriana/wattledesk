@@ -5,6 +5,7 @@ import { authMiddleware, optionalAuthMiddleware, AuthRequest, getUserPermission 
 import { logActivity, getEntityName } from '../utils/activityLogger.js';
 import { assertValidColumns, InvalidColumnError } from '../db/columns.js';
 import { workEntryLocked } from '../utils/workEntries.js';
+import { searchRecords } from '../utils/commandSearch.js';
 import type { ParsedQs } from 'qs';
 
 const router = Router();
@@ -1060,34 +1061,20 @@ router.post('/rpc/:function', authMiddleware, async (req: AuthRequest, res: Resp
   switch (fn) {
     case 'search_records': {
       const term = String(req.body?.term || '').trim().slice(0, 100);
-      if (!term) return void res.json([]);
-      const matches: { name: string; href: string }[] = [];
-      const sources = [
-        ['jobs', 'jobs', "coalesce(job_number || ' · ', '') || name"],
-        ['clients', 'clients', 'name'],
-        ['contacts', 'contacts', 'name', "name || ' ' || coalesce(email, '')"],
-        ['invoices', 'invoices', 'invoice_number'],
-        ['items', 'inventory', "coalesce(sku || ' · ', '') || name"],
-        ['assets', 'assets', "coalesce(asset_tag || ' · ', '') || name"],
-        ['vendors', 'vendors', 'name'],
-        ['issues', 'issues', 'title'],
-        ['locations', 'locations', 'name'],
-        ['kb_articles', 'knowledge-base', 'title'],
-        ['bank_accounts', 'banking', 'name'],
-        ['profiles', 'team', "coalesce(nullif(full_name, ''), email)", "coalesce(full_name, '') || ' ' || email"],
-      ];
-      for (const [table, route, label, search = label] of sources) {
-        const permission = await getUserPermission(req.user!.id, tableResourceMap[table]);
-        if (permission !== 'read' && permission !== 'write') continue;
-        const rows = queryAll<{ id: string; name: string }>(
-          `SELECT id, ${label} AS name, instr(lower(${search}), lower(?)) AS position
-           FROM ${table} WHERE position > 0 ORDER BY position, name, id LIMIT 5`,
-          [term],
-        );
-        if (rows.error) return void res.status(500).json({ error: 'Search failed' });
-        for (const row of rows.data || []) matches.push({ name: row.name, href: `/${route}/${encodeURIComponent(row.id)}` });
+      // Older workspaces request just a term and expect an array.
+      const paginated = req.body?.offset !== undefined;
+      if (!term) return void res.json(paginated ? { results: [], hasMore: false } : []);
+      const requestedOffset = Number(req.body?.offset);
+      const offset = Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : 0;
+      try {
+        const matches = await searchRecords(getDatabase(), term, async resource => {
+          const permission = await getUserPermission(req.user!.id, resource);
+          return permission === 'read' || permission === 'write';
+        }, offset);
+        res.json(paginated ? matches : matches.results);
+      } catch {
+        res.status(500).json({ error: 'Search failed' });
       }
-      res.json(matches);
       break;
     }
     case 'my_access': {

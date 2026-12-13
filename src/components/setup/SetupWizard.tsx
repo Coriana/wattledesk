@@ -33,6 +33,15 @@ export function SetupWizard({ initial, onComplete }:{initial:SetupDefaults;onCom
   const [title,description] = steps[step];
   const done = step===3;
   const invoice = `${draft.prefix.trim()}${String(draft.number).padStart(5,'0')}`;
+  const formatExample = (amount:number) => {
+    try {
+      return new Intl.NumberFormat(draft.locale, { style:'currency', currency:draft.currency }).format(amount);
+    } catch {
+      return amount.toFixed(2);
+    }
+  };
+  const taxRate = Number(draft.taxRate);
+  const exampleTax = Number.isFinite(taxRate) ? taxRate : 0;
   const save = useMutation({
     mutationFn:()=>workspace('setup',draft),
     onSuccess:()=>setStep(3),
@@ -92,6 +101,9 @@ export function SetupWizard({ initial, onComplete }:{initial:SetupDefaults;onCom
         {step===1 && <div className="grid grid-cols-2 gap-4">
           {field('taxName','Tax name',{required:true,autoFocus:true})}
           {field('taxRate','Tax rate (%)',{type:'number',step:'.01',min:0,max:100,required:true})}
+          <div className="col-span-2 rounded-lg bg-secondary/50 p-3 text-sm">
+            <strong>Tax preview:</strong> A {formatExample(100)} item + {formatExample(exampleTax)} {draft.taxName || 'tax'} = <strong>{formatExample(100 + exampleTax)}</strong>
+          </div>
           {field('prefix','Invoice prefix',{required:true,maxLength:10,pattern:'.*[^\\s\\-].*'})}
           {field('number','Starting number',{type:'number',min:1,required:true})}
           {field('terms','Terms (days)',{type:'number',min:0,max:365,required:true})}

@@ -1,314 +1,173 @@
-import { downloadCsv } from '@/lib/csv';
-import { useCallback, useEffect, useState } from 'react';
-import { supabase } from '@/integrations/supabase/client';
+import { useSearchParams } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Download } from 'lucide-react';
+import { z } from 'zod';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { useBranding } from '@/contexts/BrandingContext';
+import { ErrorState, LoadingState, Metric } from '@/components/shared/Workspace';
 import { useReportRange } from '@/hooks/useReportRange';
+import { useAuth } from '@/contexts/AuthContext';
+import { useBranding } from '@/contexts/BrandingContext';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { downloadCsv } from '@/lib/csv';
+import { workspace } from '@/lib/records';
+import { cn } from '@/lib/utils';
 
-interface PLData {
+type Breakdown = { name: string; amount: number }[];
+interface ProfitLoss {
   income: number;
-  writtenOff: number;
   expenses: number;
   purchases: number;
+  badDebt: number;
   netProfit: number;
+  clients: Breakdown;
+  categories: Breakdown;
+  vendors: Breakdown;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+const reportDate = z.string().date();
 
 export default function ProfitLossReport() {
-  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
-  const [loading, setLoading] = useState(false);
-  const [data, setData] = useState<PLData | null>(null);
-  const [incomeByClient, setIncomeByClient] = useState<{ name: string; amount: number }[]>([]);
-  const [expensesByCategory, setExpensesByCategory] = useState<{ category: string; amount: number }[]>([]);
-  const [purchasesByVendor, setPurchasesByVendor] = useState<{ name: string; amount: number }[]>([]);
-
+  const [params, setParams] = useSearchParams();
+  const { startDate, endDate, setStartDate, setEndDate } = useReportRange();
+  const { user } = useAuth();
   const { formatCurrency } = useBranding();
+  const { canRead, permissions } = usePermissions();
+  const canReadPayments = canRead('payments');
+  const received = params.get('basis') === 'cash';
+  const basis = received ? 'cash' : 'accrual';
+  const basisLabel = received ? 'Cash received' : 'Accrual';
+  const validRange = reportDate.safeParse(startDate).success && reportDate.safeParse(endDate).success && startDate <= endDate;
+  const canRun = validRange && (!received || canReadPayments);
 
-  const fetchReport = useCallback(async () => {
-    setLoading(true);
+  const { data, error, isFetching, refetch } = useQuery({
+    queryKey: ['profit-loss', user?.id, basis, startDate, endDate, permissions],
+    enabled: Boolean(user) && canRun,
+    retry: false,
+    queryFn: () => workspace<ProfitLoss>('profit-loss', { basis, from: startDate, to: endDate }),
+  });
 
-    // Accrual basis, excluding sales tax.
-    const { data: invoices } = await supabase
-      .from('invoices')
-      .select('subtotal, status, client_id, clients(name)')
-      .in('status', ['sent','overdue','paid','partially_paid','written_off'])
-      .gte('issue_date', startDate)
-      .lte('issue_date', endDate);
+  function handleBasisChange(value: string) {
+    const next = new URLSearchParams(params);
+    if (value === 'cash') next.set('basis', 'cash');
+    else next.delete('basis');
+    setParams(next, { replace: true });
+  }
 
-    // Fetch written off invoices (bad debt)
-    const { data: writtenOffInvoices } = await supabase
-      .from('invoices')
-      .select('total, subtotal, amount_paid')
-      .eq('status', 'written_off')
-      .gte('issue_date', startDate)
-      .lte('issue_date', endDate);
-
-    // A purchase allocation is already included in the purchase amount.
-    const { data: expenses } = await supabase
-      .from('expenses')
-      .select('amount, category')
-      .is('purchase_id', null)
-      .gte('date', startDate)
-      .lte('date', endDate);
-
-    // Fetch purchases (bills paid)
-    const { data: purchases } = await supabase
-      .from('purchases')
-      .select('amount, vendor_name, vendor_id, vendors(name)')
-      .gte('date', startDate)
-      .lte('date', endDate);
-
-    // Calculate totals
-    const income = (invoices || []).reduce((sum, inv) => sum + (inv.subtotal || 0), 0);
-    const writtenOff = (writtenOffInvoices || []).reduce((sum, inv) => sum + (inv.total ? inv.subtotal*Math.max(0,inv.total-inv.amount_paid)/inv.total : 0), 0);
-    const totalExpenses = (expenses || []).reduce((sum, exp) => sum + (exp.amount || 0), 0);
-    const totalPurchases = (purchases || []).reduce((sum, p) => sum + (p.amount || 0), 0);
-
-    // Group income by client
-    const clientMap = new Map<string, number>();
-    (invoices || []).forEach(inv => {
-      const clientName = inv.clients?.name || 'Unknown';
-      clientMap.set(clientName, (clientMap.get(clientName) || 0) + (inv.subtotal || 0));
-    });
-    const clientBreakdown = Array.from(clientMap.entries())
-      .map(([name, amount]) => ({ name, amount }))
-      .sort((a, b) => b.amount - a.amount);
-
-    // Group expenses by category
-    const catMap = new Map<string, number>();
-    (expenses || []).forEach(exp => {
-      const cat = exp.category || 'Uncategorized';
-      catMap.set(cat, (catMap.get(cat) || 0) + (exp.amount || 0));
-    });
-    const catBreakdown = Array.from(catMap.entries())
-      .map(([category, amount]) => ({ category, amount }))
-      .sort((a, b) => b.amount - a.amount);
-
-    // Group purchases by vendor
-    const vendorMap = new Map<string, number>();
-    (purchases || []).forEach(p => {
-      const vendorName = p.vendors?.name || p.vendor_name || 'Unknown';
-      vendorMap.set(vendorName, (vendorMap.get(vendorName) || 0) + (p.amount || 0));
-    });
-    const vendorBreakdown = Array.from(vendorMap.entries())
-      .map(([name, amount]) => ({ name, amount }))
-      .sort((a, b) => b.amount - a.amount);
-
-    setData({
-      income,
-      writtenOff,
-      expenses: totalExpenses,
-      purchases: totalPurchases,
-      netProfit: income - totalExpenses - totalPurchases - writtenOff,
-    });
-    setIncomeByClient(clientBreakdown);
-    setExpensesByCategory(catBreakdown);
-    setPurchasesByVendor(vendorBreakdown);
-    setLoading(false);
-  }, [startDate, endDate]);
-
-  useEffect(() => {
-    fetchReport();
-  }, [fetchReport]);
+  const report = canRun && !error ? data : undefined;
+  const incomeLabel = received ? 'Income received' : 'Income';
+  const summary = report ? [
+    { name: incomeLabel, amount: report.income },
+    { name: 'Expenses', amount: report.expenses },
+    { name: 'Purchases', amount: report.purchases },
+    ...(!received ? [{ name: 'Bad Debt', amount: report.badDebt }] : []),
+    { name: 'Net Profit', amount: report.netProfit },
+  ] : [];
+  const sections = report ? [
+    { title: `${incomeLabel} by Client`, heading: 'Client', rows: report.clients, empty: 'No income recorded' },
+    { title: 'Expenses by Category', heading: 'Category', rows: report.categories, empty: 'No expenses recorded' },
+    { title: 'Purchases by Vendor', heading: 'Vendor', rows: report.vendors, empty: 'No purchases recorded' },
+  ] : [];
 
   function handleExportCsv() {
-    if (!data) return;
-
-    const headers = ['Section', 'Name', 'Amount'];
+    if (!report || isFetching) return;
     const rows = [
-      ...incomeByClient.map((item) => ['Income by Client', item.name, round2(item.amount)]),
-      ...expensesByCategory.map((item) => ['Expenses by Category', item.category, round2(item.amount)]),
-      ...purchasesByVendor.map((item) => ['Purchases by Vendor', item.name, round2(item.amount)]),
-      ['Summary', 'Income', round2(data.income)],
-      ['Summary', 'Expenses', round2(data.expenses)],
-      ['Summary', 'Purchases', round2(data.purchases)],
-      ['Summary', 'Bad Debt', round2(data.writtenOff)],
-      ['Summary', 'Net Profit', round2(data.netProfit)],
+      ...sections.flatMap(({ title, rows }) => rows.map(item => [title, item.name, item.amount])),
+      ...summary.map(item => ['Summary', item.name, item.amount]),
     ];
-
-    downloadCsv(`profit-loss-${startDate}-to-${endDate}.csv`, headers, rows);
+    downloadCsv(
+      `profit-loss-${basis}-${startDate}-to-${endDate}.csv`,
+      ['Section', 'Name', 'Amount', 'Basis', 'Start Date', 'End Date'],
+      rows.map(row => [...row, basisLabel, startDate, endDate]),
+    );
   }
 
   return (
     <div className="space-y-6">
-      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
+      <Button variant="outline" className="print:hidden" onClick={handleExportCsv} disabled={!report || isFetching}>
+        <Download className="h-4 w-4" />Export CSV
+      </Button>
       <Card>
         <CardHeader>
-          <CardTitle>Date Range</CardTitle>
+          <CardTitle>Date Range and Basis</CardTitle>
         </CardHeader>
-        <CardContent>
-          <div className="flex gap-4 items-end">
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-end gap-4">
             <div className="space-y-2">
               <Label htmlFor="range-start">Start Date</Label>
-              <Input id="range-start"
-                type="date"
-                value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
-              />
+              <Input id="range-start" type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
             </div>
             <div className="space-y-2">
               <Label htmlFor="range-end">End Date</Label>
-              <Input id="range-end"
-                type="date"
-                value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
-              />
+              <Input id="range-end" type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
             </div>
-            <Button onClick={fetchReport} disabled={loading}>
-              {loading ? 'Loading...' : 'Run Report'}
+            <div className="space-y-2">
+              <Label htmlFor="profit-loss-basis">Basis</Label>
+              <select
+                id="profit-loss-basis"
+                aria-describedby="profit-loss-basis-help"
+                value={basis}
+                onChange={e => handleBasisChange(e.target.value)}
+                className="block h-10 rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <option value="accrual">Accrual</option>
+                <option value="cash" disabled={!canReadPayments}>Cash received</option>
+              </select>
+            </div>
+            <Button className="print:hidden" onClick={() => void refetch()} disabled={!canRun || isFetching}>
+              {isFetching ? 'Loading…' : 'Run Report'}
             </Button>
+          </div>
+          <div id="profit-loss-basis-help" className="space-y-1 text-sm text-muted-foreground">
+            <p>{received
+              ? 'Income uses recorded receipt dates and excludes internal client credit and the invoice tax share of receipts. Any overpayment is included as cash received. Bad debt does not affect this view.'
+              : 'Income uses invoice issue dates, excludes drafts, voids and tax, and shows any written-off balance under Bad Debt in the invoice’s issue period.'}</p>
+            <p>Purchases use the recorded payment date and amount before tax. Standalone expenses use the recorded date and amount; the expense ledger has no separate payment date or tax amount.</p>
+            {!canReadPayments && <p>Cash received requires permission to read Payments.</p>}
           </div>
         </CardContent>
       </Card>
 
-      {data && (
+      {!validRange && <p role="alert" className="text-destructive">Enter valid dates with the start date on or before the end date.</p>}
+      {canRun && error && <ErrorState message={`Could not run Profit & Loss: ${error.message}`} retry={() => void refetch()} />}
+      {canRun && !error && !report && <LoadingState />}
+
+      {report && (
         <>
-          <div className="grid gap-4 md:grid-cols-5">
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">Income</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-green-600 dark:text-green-400">{formatCurrency(data.income)}</div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">Expenses</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-red-600 dark:text-red-400">{formatCurrency(data.expenses)}</div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">Purchases</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-red-600 dark:text-red-400">{formatCurrency(data.purchases)}</div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">Bad Debt</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-bold text-orange-600 dark:text-orange-400">{formatCurrency(data.writtenOff)}</div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">Net Profit</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <div className={`text-2xl font-bold ${data.netProfit >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                  {formatCurrency(data.netProfit)}
-                </div>
-              </CardContent>
-            </Card>
+          <div className={cn('grid grid-cols-2 gap-4', received ? 'lg:grid-cols-4' : 'lg:grid-cols-5')}>
+            {summary.map(item => <Metric key={item.name} label={item.name} value={formatCurrency(item.amount)} />)}
           </div>
-
           <div className="grid gap-6 md:grid-cols-3">
-            <Card>
-              <CardHeader>
-                <CardTitle>Income by Client</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Client</TableHead>
-                      <TableHead className="text-right">Amount</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {incomeByClient.length === 0 ? (
+            {sections.map(({ title, heading, rows, empty }) => (
+              <Card key={title}>
+                <CardHeader><CardTitle>{title}</CardTitle></CardHeader>
+                <CardContent>
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={2} className="text-center text-muted-foreground">
-                          No income recorded
-                        </TableCell>
+                        <TableHead>{heading}</TableHead>
+                        <TableHead className="text-right">Amount</TableHead>
                       </TableRow>
-                    ) : (
-                      incomeByClient.map((item, i) => (
-                        <TableRow key={i}>
+                    </TableHeader>
+                    <TableBody>
+                      {rows.length ? rows.map(item => (
+                        <TableRow key={item.name}>
                           <TableCell>{item.name}</TableCell>
                           <TableCell className="text-right">{formatCurrency(item.amount)}</TableCell>
                         </TableRow>
-                      ))
-                    )}
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle>Expenses by Category</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Category</TableHead>
-                      <TableHead className="text-right">Amount</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {expensesByCategory.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={2} className="text-center text-muted-foreground">
-                          No expenses recorded
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      expensesByCategory.map((item, i) => (
-                        <TableRow key={i}>
-                          <TableCell>{item.category}</TableCell>
-                          <TableCell className="text-right">{formatCurrency(item.amount)}</TableCell>
+                      )) : (
+                        <TableRow>
+                          <TableCell colSpan={2} className="text-center text-muted-foreground">{empty}</TableCell>
                         </TableRow>
-                      ))
-                    )}
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle>Purchases by Vendor</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Vendor</TableHead>
-                      <TableHead className="text-right">Amount</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {purchasesByVendor.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={2} className="text-center text-muted-foreground">
-                          No purchases recorded
-                        </TableCell>
-                      </TableRow>
-                    ) : (
-                      purchasesByVendor.map((item, i) => (
-                        <TableRow key={i}>
-                          <TableCell>{item.name}</TableCell>
-                          <TableCell className="text-right">{formatCurrency(item.amount)}</TableCell>
-                        </TableRow>
-                      ))
-                    )}
-                  </TableBody>
-                </Table>
-              </CardContent>
-            </Card>
+                      )}
+                    </TableBody>
+                  </Table>
+                </CardContent>
+              </Card>
+            ))}
           </div>
         </>
       )}

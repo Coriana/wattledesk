@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { ThemeProvider } from "next-themes";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { AuthProvider } from "@/contexts/AuthContext";
@@ -12,6 +12,7 @@ import { ConfirmProvider } from "@/components/ConfirmDialog";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import Account from "@/pages/Account";
 import NotFound from "@/pages/NotFound";
+import { queryClient } from '@/lib/queryClient';
 
 const AppLayout = lazy(() => import('@/components/layout/AppLayout'));
 const Dashboard = lazy(() => import('@/pages/Dashboard'));
@@ -47,8 +48,6 @@ const Locations = lazy(() => import('@/pages/Locations'));
 const LocationDetail = lazy(() => import('@/pages/LocationDetail'));
 const Docs = lazy(() => import('@/pages/Docs'));
 const ActivityLog = lazy(() => import('@/pages/ActivityLog'));
-
-const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } });
 
 const App = () => (
   <QueryClientProvider client={queryClient}>

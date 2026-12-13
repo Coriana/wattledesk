@@ -1,4 +1,5 @@
 import { apiFetch } from '@/integrations/supabase/client';
+import { invalidateCachedViews } from '@/lib/queryClient';
 import { dayKey, displayDate } from '@/lib/formatting';
 import type { JobWorkspace } from '@/hooks/useJob';
 import type { Tables } from '@/integrations/supabase/types';
@@ -53,6 +54,7 @@ async function postInvoiceRequest(path: string, body: object, fallbackError: str
 
 export async function emailInvoice(invoiceId: string, recipientEmail: string, message?: string, reminder = false) {
   await postInvoiceRequest('/mail/send-invoice', { invoiceId, recipientEmail, message, reminder }, 'Unable to send invoice');
+  invalidateCachedViews();
 }
 
 interface BulkEmailResult {
@@ -63,6 +65,7 @@ interface BulkEmailResult {
 
 export async function emailInvoices(invoiceIds: string[]): Promise<BulkEmailResult> {
   const response = await postInvoiceRequest('/mail/send-invoices', { invoiceIds }, 'Unable to send invoices');
+  invalidateCachedViews();
   return response.json();
 }
 
