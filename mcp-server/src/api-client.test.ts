@@ -35,7 +35,7 @@ test("buildErrorMessage gives auth guidance on 401", () => {
   const msg = buildErrorMessage(401, "clients", undefined, { error: "Invalid or revoked API key" });
   assert.match(msg, /HTTP 401/);
   assert.match(msg, /Invalid or revoked API key/);
-  assert.match(msg, /CLIENTFLOW_API_KEY/);
+  assert.match(msg, /WATTLEDESK_API_KEY/);
 });
 
 test("buildErrorMessage gives permission guidance on 403", () => {

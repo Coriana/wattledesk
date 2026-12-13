@@ -1,9 +1,10 @@
 import { Router, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { queryAll, queryOne, execute } from '../db/database.js';
-import { authMiddleware, optionalAuthMiddleware, AuthRequest, requirePermission } from '../middleware/auth.js';
+import { getDatabase, queryAll, queryOne, execute } from '../db/database.js';
+import { authMiddleware, optionalAuthMiddleware, AuthRequest, getUserPermission } from '../middleware/auth.js';
 import { logActivity, getEntityName } from '../utils/activityLogger.js';
-import { getTableColumns, assertValidColumns, areValidColumns, InvalidColumnError } from '../db/columns.js';
+import { assertValidColumns, InvalidColumnError } from '../db/columns.js';
+import { workEntryLocked } from '../utils/workEntries.js';
 import type { ParsedQs } from 'qs';
 
 const router = Router();
@@ -13,6 +14,7 @@ const tableResourceMap: Record<string, string> = {
   client_contacts: 'clients',
   contacts: 'clients',
   contact_affiliations: 'clients',
+  client_contact_history: 'clients',
   jobs: 'jobs',
   job_assignments: 'jobs',
   job_assets: 'jobs',
@@ -25,6 +27,8 @@ const tableResourceMap: Record<string, string> = {
   purchase_allocations: 'purchases',
   items: 'inventory',
   inventory_movements: 'inventory',
+  item_price_history: 'inventory',
+  vendor_item_mappings: 'inventory',
   assets: 'assets',
   asset_documents: 'assets',
   asset_history: 'assets',
@@ -40,6 +44,7 @@ const tableResourceMap: Record<string, string> = {
   kb_articles: 'kb',
   kb_attachments: 'kb',
   kb_article_issues: 'kb',
+  kb_article_history: 'kb',
   vendors: 'vendors',
   vendor_contacts: 'vendors',
   locations: 'locations',
@@ -47,8 +52,10 @@ const tableResourceMap: Record<string, string> = {
   bank_accounts: 'banking',
   bank_transactions: 'banking',
   profiles: 'team',
+  profile_history: 'team',
   user_roles: 'team',
   roles: 'settings',
+  resources: 'settings',
   role_permissions: 'settings',
   company_settings: 'settings',
   trading_names: 'settings',
@@ -60,7 +67,34 @@ const tableResourceMap: Record<string, string> = {
 };
 
 const allowedTables = new Set(Object.keys(tableResourceMap));
-const publicTables = new Set(['company_settings']);
+const identifier = /^[a-z_][a-z0-9_]*$/i;
+const brandingFields = new Set(['app_name', 'logo_url', 'favicon_url', 'name', 'currency', 'currency_locale']);
+const privateFields = new Set(['password_hash', 'invite_token', 'invite_expires_at', 'key_hash']);
+const ledgerTables = new Set(['invoices', 'invoice_lines', 'payments', 'purchases', 'purchase_allocations', 'inventory_movements']);
+const reconciliationFields = new Set([
+  'is_reconciled', 'matched_payment_id', 'matched_purchase_id', 'balance_effect', 'reconciled_at', 'reconciled_by',
+]);
+const queryOptions = new Set(['select', 'order', 'limit', 'offset', 'count', 'or']);
+const tablesWithUpdatedAt = new Set([
+  'clients', 'jobs', 'assets', 'items', 'profiles', 'issues', 'locations', 'kb_articles',
+  'contacts', 'contact_affiliations', 'company_settings',
+]);
+
+function presentRow(row: Record<string, unknown> | null) {
+  if (!row) return row;
+  for (const key of privateFields) delete row[key];
+  for (const key of ['scopes','tags','old_values','new_values']) {
+    const value = row[key];
+    if (typeof value !== 'string') continue;
+    try {
+      const parsed = JSON.parse(value, (field, item) => privateFields.has(field) ? undefined : item);
+      row[key] = key === 'scopes' && !Array.isArray(parsed) ? [String(parsed)] : parsed;
+    } catch {
+      row[key] = key === 'tags' || key === 'scopes' ? value.split(',').map(item => item.trim()).filter(Boolean) : null;
+    }
+  }
+  return row;
+}
 
 type RelationConfig = {
   table: string;
@@ -78,11 +112,12 @@ type SelectRelation = {
 
 /**
  * Thrown when a select references a relation name that has no entry in
- * `relationMappings`, or a belongsTo entry that is missing its `fk`. Caught
- * in the GET route handlers and turned into a 400 so a typo'd or
- * unmapped relation fails loudly instead of silently dropping data.
+ * `relationMappings`, or a belongsTo entry that is missing its `fk`.
  */
 class InvalidRelationError extends Error {}
+class PrivateSettingsError extends Error {}
+
+const MAX_RELATION_DEPTH = 3;
 
 type QueryParamValue = string | ParsedQs | (string | ParsedQs)[] | undefined;
 
@@ -144,15 +179,21 @@ const relationMappings: Record<string, Record<string, RelationConfig>> = {
   issues: {
     clients: { table: 'clients', fk: 'client_id' },
     purchases: { table: 'purchases', fk: 'purchase_id' },
+    jobs: { table: 'jobs', fk: 'job_id' },
+    vendors: { table: 'vendors', fk: 'vendor_id' },
+    assets: { table: 'assets', fk: 'asset_id' },
   },
   issue_jobs: {
     jobs: { table: 'jobs', fk: 'job_id' },
+    issues: { table: 'issues', fk: 'issue_id' },
   },
   issue_assets: {
     assets: { table: 'assets', fk: 'asset_id' },
+    issues: { table: 'issues', fk: 'issue_id' },
   },
   issue_items: {
     items: { table: 'items', fk: 'item_id' },
+    issues: { table: 'issues', fk: 'issue_id' },
   },
   issue_bookmarks: {
     issues: { table: 'issues', fk: 'issue_id' },
@@ -173,12 +214,12 @@ const relationMappings: Record<string, Record<string, RelationConfig>> = {
   },
 };
 
-function splitSelect(select: string): string[] {
+function splitCommaList(value: string): string[] {
   const tokens: string[] = [];
   let buffer = '';
   let depth = 0;
 
-  for (const char of select) {
+  for (const char of value) {
     if (char === ',' && depth === 0) {
       if (buffer.trim()) {
         tokens.push(buffer.trim());
@@ -199,12 +240,12 @@ function splitSelect(select: string): string[] {
   return tokens;
 }
 
-function parseSelect(select: string): { fields: string[]; relations: SelectRelation[] } {
+function parseSelect(select: string, depth = 0): { fields: string[]; relations: SelectRelation[] } {
   if (!select) {
     return { fields: ['*'], relations: [] };
   }
 
-  const tokens = splitSelect(select.replace(/\s+/g, ' '));
+  const tokens = splitCommaList(select.replace(/\s+/g, ' '));
   const fields: string[] = [];
   const relations: SelectRelation[] = [];
 
@@ -216,22 +257,17 @@ function parseSelect(select: string): { fields: string[]; relations: SelectRelat
 
     const parenIndex = token.indexOf('(');
     if (parenIndex !== -1 && token.endsWith(')')) {
+      if (depth >= MAX_RELATION_DEPTH) continue;
       const before = token.slice(0, parenIndex).trim();
-      if (!before) continue;
       const inner = token.slice(parenIndex + 1, -1);
-      const [aliasPart, relationPart] = before.includes(':')
-        ? before.split(':', 2).map(part => part.trim())
+      const colon = before.indexOf(':');
+      const [aliasPart, relationPart] = colon !== -1
+        ? [before.slice(0, colon).trim(), before.slice(colon + 1).trim()]
         : [undefined, before];
 
-      // Recurse into the parenthesized inner content so nested relations
-      // (e.g. `invoices(invoice_number, clients(name))`) aren't discarded.
-      // Column lists inside `inner` are intentionally ignored here (see
-      // attachRelations, which always fetches related rows with SELECT *);
-      // only the nested relation names are kept. Parsing itself is not
-      // depth-limited - splitSelect's paren-depth tracking already bounds
-      // recursion to the literal nesting present in the (finite) query
-      // string. attachRelations is what enforces the business depth cap.
-      const { relations: children } = parseSelect(inner);
+      // Related rows keep their existing projection; parse inner selects for
+      // nested relation names only.
+      const { relations: children } = parseSelect(inner, depth + 1);
 
       relations.push({
         relationName: relationPart,
@@ -268,7 +304,7 @@ function normalizePayload(table: string, payload: Record<string, any>) {
       normalized[key] = value ? 1 : 0;
       return;
     }
-    if (Array.isArray(value)) {
+    if (value && typeof value === 'object') {
       normalized[key] = JSON.stringify(value);
     }
   });
@@ -287,46 +323,22 @@ function normalizePayload(table: string, payload: Record<string, any>) {
   return normalized;
 }
 
-/**
- * Validates that every key in `columns` is a real column of `table`.
- * On failure, writes a 400 response and returns false so the caller can bail out.
- */
-function validateColumns(res: Response, table: string, columns: string[]): boolean {
-  try {
-    assertValidColumns(table, columns);
-    return true;
-  } catch (err) {
-    if (err instanceof InvalidColumnError) {
-      res.status(400).json({ error: 'Invalid column name' });
-      return false;
-    }
-    throw err;
+function assertExposedColumns(table: string, columns: string[], brandingOnly = false) {
+  if (brandingOnly && columns.some(column => !brandingFields.has(column))) {
+    throw new PrivateSettingsError();
   }
+  if (columns.some(column => privateFields.has(column))) throw new InvalidColumnError();
+  assertValidColumns(table, columns);
 }
 
-function buildWhereClause(query: Record<string, any>, tableName: string): { clause: string; params: any[] } {
-  const conditions: string[] = [];
-  const params: any[] = [];
-
-  const splitFilters = (input: string): string[] => {
-    const tokens: string[] = [];
-    let buffer = '';
-    let depth = 0;
-
-    for (const char of input) {
-      if (char === ',' && depth === 0) {
-        if (buffer.trim()) tokens.push(buffer.trim());
-        buffer = '';
-        continue;
-      }
-      if (char === '(') depth++;
-      if (char === ')') depth = Math.max(0, depth - 1);
-      buffer += char;
-    }
-
-    if (buffer.trim()) tokens.push(buffer.trim());
-    return tokens;
-  };
+function buildWhereClause(
+  query: Record<string, any>,
+  tableName: string,
+  brandingOnly = false,
+  id?: string,
+): { clause: string; params: any[] } {
+  const conditions = id === undefined ? [] : [`${tableName}.id = ?`];
+  const params: any[] = id === undefined ? [] : [id];
 
   const parseValues = (raw: string): any[] => {
     const trimmed = raw.trim();
@@ -346,9 +358,7 @@ function buildWhereClause(query: Record<string, any>, tableName: string): { clau
   };
 
   const buildCondition = (field: string, operator: string, value: string, negated: boolean) => {
-    if (!getTableColumns(tableName).has(field)) {
-      throw new InvalidColumnError(`Invalid column: ${field}`);
-    }
+    assertExposedColumns(tableName, [field], brandingOnly);
     const column = `${tableName}.${field}`;
 
     switch (operator) {
@@ -411,7 +421,7 @@ function buildWhereClause(query: Record<string, any>, tableName: string): { clau
   };
 
   for (const [key, value] of Object.entries(query)) {
-    if (['select', 'order', 'limit', 'offset', 'count', 'or'].includes(key)) continue;
+    if (queryOptions.has(key)) continue;
 
     if (key.includes('.not.')) {
       const [field, operator] = key.split('.not.');
@@ -428,16 +438,14 @@ function buildWhereClause(query: Record<string, any>, tableName: string): { clau
       continue;
     }
 
-    if (!getTableColumns(tableName).has(key)) {
-      throw new InvalidColumnError(`Invalid column: ${key}`);
-    }
+    assertExposedColumns(tableName, [key], brandingOnly);
     conditions.push(`${tableName}.${key} = ?`);
     params.push(value);
   }
 
   const orValue = normalizeQueryValue(query.or as QueryParamValue);
   if (orValue) {
-    const orParts = splitFilters(orValue);
+    const orParts = splitCommaList(orValue);
     const orConditions: string[] = [];
     const orParams: any[] = [];
 
@@ -460,22 +468,58 @@ function buildWhereClause(query: Record<string, any>, tableName: string): { clau
   };
 }
 
-// Business cap on relation nesting depth (1 = the relation directly on the
-// queried table, 2 = a relation nested inside that, 3 = one level further).
-// parseSelect will happily parse deeper than this (see comment there), but
-// attachRelations stops issuing queries/attaching data past this depth so a
-// pathologically deep `select=` can't fan out into unbounded DB round-trips.
-const MAX_RELATION_DEPTH = 3;
+function validateRelations(table: string, relations: SelectRelation[]) {
+  const tableRelations = relationMappings[table] ?? {};
+  for (const { relationName, alias, children } of relations) {
+    if (!Object.hasOwn(tableRelations, relationName)) {
+      throw new InvalidRelationError(`Unknown relation '${relationName}' for table '${table}'`);
+    }
+    const config = tableRelations[relationName];
+    if (config.direction !== 'hasMany' && !config.fk) {
+      throw new InvalidRelationError(`Relation '${relationName}' for table '${table}' is missing an fk configuration`);
+    }
+    if (alias !== undefined && (!identifier.test(alias) || Object.hasOwn(Object.prototype, alias) || privateFields.has(alias.toLowerCase()))) {
+      throw new InvalidColumnError();
+    }
+    validateRelations(config.table, children);
+  }
+}
 
-async function attachRelations(table: string, rows: any[], relations: SelectRelation[], depth = 1): Promise<void> {
-  if (!rows.length || !relations.length) return;
-  if (depth > MAX_RELATION_DEPTH) return;
-  const tableRelations = relationMappings[table] || {};
+function getSelect(table: string, select: string | undefined, brandingOnly: boolean) {
+  const { fields, relations } = parseSelect(select || '*');
+  if (brandingOnly && relations.length) throw new PrivateSettingsError();
+  assertExposedColumns(table, brandingOnly ? fields : fields.filter(field => field !== '*'), brandingOnly);
+  validateRelations(table, relations);
+
+  if (fields.includes('*')) return { fieldList: `${table}.*`, relations };
+  const projection = new Set(fields);
+  for (const { relationName } of relations) {
+    const config = relationMappings[table][relationName];
+    projection.add(config.direction === 'hasMany' ? config.localKey || 'id' : config.fk!);
+  }
+  return { fieldList: [...projection].map(field => `${table}.${field}`).join(', '), relations };
+}
+
+function getOrderClause(table: string, order: string | undefined, brandingOnly: boolean) {
+  const parts = (order || '').split(',').map(part => part.trim()).filter(Boolean);
+  if (!parts.length) return '';
+  const columns = parts.map(part => {
+    const [field, direction] = part.split('.');
+    assertExposedColumns(table, [field], brandingOnly);
+    return `${table}.${field} ${direction === 'desc' ? 'DESC' : 'ASC'}`;
+  });
+  return `ORDER BY ${columns.join(', ')}`;
+}
+
+async function attachRelations(table: string, rows: any[], relations: SelectRelation[], userId: string): Promise<void> {
+  if (!rows.length) return;
 
   for (const rel of relations) {
-    const config = tableRelations[rel.relationName];
-    if (!config) {
-      throw new InvalidRelationError(`Unknown relation '${rel.relationName}' for table '${table}'`);
+    const config = relationMappings[table][rel.relationName];
+    // Team readers can see role names even without access to Settings.
+    if (table !== 'user_roles') {
+      const permission = await getUserPermission(userId, tableResourceMap[config.table]);
+      if (permission !== 'read' && permission !== 'write') continue;
     }
     const alias = rel.alias || rel.relationName;
 
@@ -496,10 +540,11 @@ async function attachRelations(table: string, rows: any[], relations: SelectRela
 
       if (result.error) continue;
 
-      const relatedRows = result.data || [];
-      const grouped = new Map<string | number, any[]>();
+      const relatedRows = (result.data || []).map(presentRow);
+      const grouped = new Map<string | number, Record<string, unknown>[]>();
       relatedRows.forEach(item => {
         const key = item[remoteKey];
+        if (typeof key !== 'string' && typeof key !== 'number') return;
         if (!grouped.has(key)) grouped.set(key, []);
         grouped.get(key)!.push(item);
       });
@@ -513,13 +558,10 @@ async function attachRelations(table: string, rows: any[], relations: SelectRela
       // object is shared by reference with the arrays attached above, so
       // mutating it here is visible on every parent row it was grouped into.
       if (rel.children.length) {
-        await attachRelations(config.table, relatedRows, rel.children, depth + 1);
+        await attachRelations(config.table, relatedRows, rel.children, userId);
       }
     } else {
-      const fk = config.fk;
-      if (!fk) {
-        throw new InvalidRelationError(`Relation '${rel.relationName}' for table '${table}' is missing an fk configuration`);
-      }
+      const fk = config.fk!;
       const ids = Array.from(new Set(rows.map(row => row[fk]).filter(Boolean)));
       if (!ids.length) {
         rows.forEach(row => (row[alias] = null));
@@ -527,11 +569,12 @@ async function attachRelations(table: string, rows: any[], relations: SelectRela
       }
 
       const placeholders = ids.map(() => '?').join(',');
-      const result = queryAll<any>(`SELECT * FROM ${config.table} WHERE id IN (${placeholders})`, ids);
+      const projection = config.table === 'profiles' ? 'id, full_name, email' : '*';
+      const result = queryAll<any>(`SELECT ${projection} FROM ${config.table} WHERE id IN (${placeholders})`, ids);
       if (result.error) continue;
 
       const map = new Map<string | number, any>();
-      (result.data || []).forEach(item => map.set(item.id, item));
+      (result.data || []).forEach(item => map.set(item.id, presentRow(item)));
       rows.forEach(row => {
         row[alias] = map.get(row[fk]) || null;
       });
@@ -541,30 +584,85 @@ async function attachRelations(table: string, rows: any[], relations: SelectRela
       // reasoning as the hasMany branch above.
       if (rel.children.length) {
         const uniqueAttached = Array.from(map.values());
-        await attachRelations(config.table, uniqueAttached, rel.children, depth + 1);
+        await attachRelations(config.table, uniqueAttached, rel.children, userId);
       }
     }
   }
 }
 
-function withAuth(
+async function withAuth(
   req: AuthRequest,
   res: Response,
   table: string,
-  handler: () => Promise<void>,
+  handler: (brandingOnly: boolean) => Promise<void>,
   options?: { write?: boolean },
 ) {
-  const isPublic = publicTables.has(table);
-  const runner = isPublic ? optionalAuthMiddleware : authMiddleware;
-  runner(req, res, async () => {
-    if (!isPublic) {
-      const resource = tableResourceMap[table];
-      const permission = requirePermission(resource, options?.write ? 'write' : 'read');
-      await permission(req, res, handler);
-      return;
+  const write = options?.write === true;
+  // Workspace pages read company defaults; only branding is available before sign-in.
+  const companyRead = table === 'company_settings' && !write;
+  const authenticate = companyRead ? optionalAuthMiddleware : authMiddleware;
+  authenticate(req, res, () => {});
+  if (res.headersSent) return;
+
+  if (!companyRead) {
+    const permission = await getUserPermission(req.user!.id, tableResourceMap[table]);
+    if (permission !== 'read' && permission !== 'write') {
+      return void res.status(403).json({ error: 'Access denied' });
     }
-    await handler();
-  });
+    if (write && permission !== 'write') {
+      return void res.status(403).json({ error: 'Write access denied' });
+    }
+  }
+
+  const ownerOnly = ['api_keys', 'api_request_log'].includes(table)
+    || (write && ['roles', 'role_permissions', 'resources'].includes(table));
+  if (ownerOnly && !queryOne("SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = 'role-owner'", [req.user!.id]).data) {
+    return void res.status(403).json({ error: 'Only owners can manage access.' });
+  }
+
+  if (write) {
+    const body = req.body ?? {};
+    const records = Array.isArray(body) && req.method === 'POST' ? body : [body];
+    if (records.some(record => !record || typeof record !== 'object' || Array.isArray(record))) {
+      return void res.status(400).json({ error: 'Expected an object for each record.' });
+    }
+    if (ledgerTables.has(table) || (table === 'bank_transactions'
+      && (req.method === 'PATCH' || records.some(row => Object.keys(row).some(key => reconciliationFields.has(key)))))) {
+      return void res.status(403).json({ error: 'Use the billing, stock or reconciliation controls to update the ledger.' });
+    }
+
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    if (table === 'user_roles' || (table === 'profiles'
+      && (req.method !== 'PATCH' || !id || Object.hasOwn(body, 'email') || Object.hasOwn(body, 'id')))) {
+      return void res.status(403).json({ error: 'Use the team account controls.' });
+    }
+    if (table === 'profiles') {
+      if (req.user!.id === id) {
+        if (Object.hasOwn(body, 'is_active') && ![true, 1, '1'].includes(body.is_active)) {
+          return void res.status(403).json({ error: 'This account is protected.' });
+        }
+      } else if (queryOne("SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = 'role-owner'", [id]).data) {
+        return void res.status(403).json({ error: 'This account is protected.' });
+      }
+    }
+    if (workEntryLocked(table, req.method, id, body)) {
+      return void res.status(409).json({ error: 'Edit an individual entry that is not linked to an invoice or purchase.' });
+    }
+  }
+
+  try {
+    await handler(companyRead && !req.user);
+  } catch (err) {
+    if (err instanceof InvalidColumnError) {
+      res.status(400).json({ error: 'Invalid column name' });
+    } else if (err instanceof InvalidRelationError) {
+      res.status(400).json({ error: err.message });
+    } else if (err instanceof PrivateSettingsError) {
+      res.status(401).json({ error: 'Authentication required.' });
+    } else {
+      throw err;
+    }
+  }
 }
 
 router.get('/:table', (req: AuthRequest, res: Response) => {
@@ -574,74 +672,27 @@ router.get('/:table', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
+  return withAuth(req, res, tableParam, async brandingOnly => {
     const { select, order, limit, offset, count } = req.query as Record<string, QueryParamValue>;
-    const selectValue = normalizeQueryValue(select) || '*';
-    const { fields, relations } = parseSelect(selectValue);
-    const tableRelations = relationMappings[tableParam] || {};
-
-    if (!fields.includes('*') && relations.length > 0) {
-      const requiredFields = new Set(fields);
-      relations.forEach(rel => {
-        const config = tableRelations[rel.relationName];
-        if (!config) return;
-        if (config.direction === 'hasMany') {
-          requiredFields.add(config.localKey || 'id');
-        } else if (config.fk) {
-          requiredFields.add(config.fk);
-        }
-      });
-      fields.length = 0;
-      requiredFields.forEach(field => fields.push(field));
-    }
-
-    if (!fields.includes('*') && !areValidColumns(tableParam, fields)) {
-      res.status(400).json({ error: 'Invalid column name' });
-      return;
-    }
-
-    let clause: string;
-    let params: any[];
-    try {
-      ({ clause, params } = buildWhereClause(req.query as Record<string, any>, tableParam));
-    } catch (err) {
-      if (err instanceof InvalidColumnError) {
-        res.status(400).json({ error: 'Invalid column name' });
-        return;
-      }
-      throw err;
-    }
-
-    let orderClause = '';
-    const orderValue = normalizeQueryValue(order);
-    if (orderValue) {
-      const orderParts = orderValue
-        .split(',')
-        .map(part => part.trim())
-        .filter(Boolean)
-        .filter(part => getTableColumns(tableParam).has(part.split('.')[0]))
-        .map(part => {
-          const [field, dir] = part.split('.');
-          return `${tableParam}.${field} ${dir === 'desc' ? 'DESC' : 'ASC'}`;
-        });
-      if (orderParts.length) {
-        orderClause = `ORDER BY ${orderParts.join(', ')}`;
-      }
-    }
+    const { fieldList, relations } = getSelect(tableParam, normalizeQueryValue(select), brandingOnly);
+    const { clause, params } = buildWhereClause(req.query, tableParam, brandingOnly);
+    const orderClause = getOrderClause(tableParam, normalizeQueryValue(order), brandingOnly);
 
     let limitClause = '';
+    const pageParams: number[] = [];
     const limitValue = normalizeQueryValue(limit);
     if (limitValue) {
-      limitClause = `LIMIT ${parseInt(limitValue, 10)}`;
-      const offsetValue = normalizeQueryValue(offset);
-      if (offsetValue) {
-        limitClause += ` OFFSET ${parseInt(offsetValue, 10)}`;
+      const pageSize = parseInt(limitValue, 10);
+      const start = parseInt(normalizeQueryValue(offset) ?? '0', 10);
+      if (!Number.isSafeInteger(pageSize) || !Number.isSafeInteger(start)) {
+        res.status(400).json({ error: 'Invalid limit or offset' });
+        return;
       }
+      limitClause = 'LIMIT ? OFFSET ?';
+      pageParams.push(pageSize, start);
     }
-
-    const fieldList = fields.includes('*') ? `${tableParam}.*` : fields.map(field => `${tableParam}.${field}`).join(', ');
     const sql = `SELECT ${fieldList} FROM ${tableParam} ${clause} ${orderClause} ${limitClause}`.trim();
-    const result = queryAll<any>(sql, params);
+    const result = queryAll<any>(sql, [...params, ...pageParams]);
 
     if (result.error) {
       res.status(500).json({ error: result.error.message });
@@ -649,22 +700,14 @@ router.get('/:table', (req: AuthRequest, res: Response) => {
     }
 
     const data = result.data || [];
-    try {
-      await attachRelations(tableParam, data, relations);
-    } catch (err) {
-      if (err instanceof InvalidRelationError) {
-        res.status(400).json({ error: err.message });
-        return;
-      }
-      throw err;
-    }
+    if (req.user) await attachRelations(tableParam, data, relations, req.user.id);
 
     if (normalizeQueryValue(count) === 'exact') {
       const countResult = queryOne<{ count: number }>(`SELECT COUNT(*) as count FROM ${tableParam} ${clause}`, params);
       res.setHeader('Content-Range', `0-${data.length}/${countResult.data?.count || 0}`);
     }
 
-    res.json(data);
+    res.json(data.map(presentRow));
   });
 });
 
@@ -676,17 +719,11 @@ router.get('/:table/:id', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
-    const selectValue = normalizeQueryValue(req.query.select as any) || '*';
-    const { fields, relations } = parseSelect(selectValue);
-
-    if (!fields.includes('*') && !areValidColumns(tableParam, fields)) {
-      res.status(400).json({ error: 'Invalid column name' });
-      return;
-    }
-
-    const fieldList = fields.includes('*') ? '*' : fields.join(', ');
-    const result = queryOne<any>(`SELECT ${fieldList} FROM ${tableParam} WHERE id = ?`, [idParam]);
+  return withAuth(req, res, tableParam, async brandingOnly => {
+    const { fieldList, relations } = getSelect(tableParam, normalizeQueryValue(req.query.select), brandingOnly);
+    const { clause, params } = buildWhereClause(req.query, tableParam, brandingOnly, idParam);
+    const orderClause = getOrderClause(tableParam, normalizeQueryValue(req.query.order), brandingOnly);
+    const result = queryOne<any>(`SELECT ${fieldList} FROM ${tableParam} ${clause} ${orderClause}`, params);
 
     if (result.error) {
       res.status(500).json({ error: result.error.message });
@@ -698,16 +735,8 @@ router.get('/:table/:id', (req: AuthRequest, res: Response) => {
       return;
     }
 
-    try {
-      await attachRelations(tableParam, [result.data], relations);
-    } catch (err) {
-      if (err instanceof InvalidRelationError) {
-        res.status(400).json({ error: err.message });
-        return;
-      }
-      throw err;
-    }
-    res.json(result.data);
+    if (req.user) await attachRelations(tableParam, [result.data], relations, req.user.id);
+    res.json(presentRow(result.data));
   });
 });
 
@@ -718,46 +747,43 @@ router.post('/:table', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
+  return withAuth(req, res, tableParam, async () => {
     // Handle batch inserts (array of records)
     if (Array.isArray(req.body)) {
-      const results: any[] = [];
-      for (const item of req.body) {
-        const data = normalizePayload(tableParam, item || {});
-        if (!data.id) {
-          data.id = uuidv4();
-        }
-
-        const columns = Object.keys(data);
-        if (!validateColumns(res, tableParam, columns)) return;
-        const placeholders = columns.map(() => '?').join(', ');
-        const values = Object.values(data);
-
-        const sql = `INSERT INTO ${tableParam} (${columns.join(', ')}) VALUES (${placeholders})`;
-        const result = execute(sql, values);
-
-        if (result.error) {
-          res.status(500).json({ error: result.error.message });
-          return;
-        }
-
-        const created = queryOne<any>(`SELECT * FROM ${tableParam} WHERE id = ?`, [data.id]);
-        if (created.data) {
-          results.push(created.data);
-          // Log activity for batch insert
-          logActivity({
-            table: tableParam,
-            action: 'created',
-            entityId: data.id,
-            entityName: getEntityName(tableParam, created.data),
-            userId: req.user?.id || null,
-            oldValues: null,
-            newValues: created.data,
-            source: 'browser',
-          });
-        }
+      const records = req.body.map(item => {
+        const data = normalizePayload(tableParam, item);
+        data.id ||= uuidv4();
+        return data;
+      });
+      for (const record of records) {
+        assertExposedColumns(tableParam, Object.keys(record));
       }
-      res.status(201).json(results);
+
+      const db = getDatabase();
+      const read = db.prepare(`SELECT * FROM ${tableParam} WHERE id = ?`);
+      const insertBatch = db.transaction(() => records.map(record => {
+        const columns = Object.keys(record);
+        const placeholders = columns.map(() => '?').join(', ');
+        db.prepare(`INSERT INTO ${tableParam} (${columns.join(', ')}) VALUES (${placeholders})`).run(...Object.values(record));
+
+        const created = read.get(record.id) as Record<string, unknown>;
+        logActivity({
+          table: tableParam,
+          action: 'created',
+          entityId: record.id,
+          entityName: getEntityName(tableParam, created),
+          userId: req.user?.id || null,
+          oldValues: null,
+          newValues: created,
+          source: 'browser',
+        });
+        return presentRow(created);
+      }));
+      try {
+        res.status(201).json(insertBatch());
+      } catch (error) {
+        res.status(500).json({ error: (error as Error).message });
+      }
       return;
     }
 
@@ -769,13 +795,10 @@ router.post('/:table', (req: AuthRequest, res: Response) => {
 
     // For company_settings, use UPSERT since there's typically only one row
     if (tableParam === 'company_settings') {
-      const tablesWithUpdatedAt = new Set(['company_settings']);
-      if (tablesWithUpdatedAt.has(tableParam)) {
-        data.updated_at = new Date().toISOString();
-      }
+      data.updated_at = new Date().toISOString();
 
       const columns = Object.keys(data);
-      if (!validateColumns(res, tableParam, columns)) return;
+      assertExposedColumns(tableParam, columns);
       const placeholders = columns.map(() => '?').join(', ');
       const values = Object.values(data);
       const updateClauses = columns.filter(col => col !== 'id').map(col => `${col} = excluded.${col}`).join(', ');
@@ -803,12 +826,12 @@ router.post('/:table', (req: AuthRequest, res: Response) => {
           source: 'browser',
         });
       }
-      res.status(201).json(created.data);
+      res.status(201).json(presentRow(created.data));
       return;
     }
 
     const columns = Object.keys(data);
-    if (!validateColumns(res, tableParam, columns)) return;
+    assertExposedColumns(tableParam, columns);
     const placeholders = columns.map(() => '?').join(', ');
     const values = Object.values(data);
 
@@ -834,7 +857,7 @@ router.post('/:table', (req: AuthRequest, res: Response) => {
         source: 'browser',
       });
     }
-    res.status(201).json(created.data);
+    res.status(201).json(presentRow(created.data));
   }, { write: true });
 });
 
@@ -846,18 +869,20 @@ router.patch('/:table/:id', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
+  return withAuth(req, res, tableParam, async () => {
     // Fetch old record before update for activity logging
     const oldRecord = queryOne<any>(`SELECT * FROM ${tableParam} WHERE id = ?`, [idParam]);
     
     const data = normalizePayload(tableParam, req.body || {});
 
-    const tablesWithUpdatedAt = new Set(['clients', 'jobs', 'assets', 'items', 'invoices', 'profiles', 'issues', 'locations', 'kb_articles']);
     if (tablesWithUpdatedAt.has(tableParam)) {
       data.updated_at = new Date().toISOString();
     }
 
-    if (!validateColumns(res, tableParam, Object.keys(data))) return;
+    assertExposedColumns(tableParam, Object.keys(data));
+    if (!Object.keys(data).length) {
+      return void res.status(400).json({ error: 'No fields specified for update' });
+    }
 
     const sets = Object.keys(data).map(key => `${key} = ?`).join(', ');
     const values = [...Object.values(data), idParam];
@@ -870,21 +895,21 @@ router.patch('/:table/:id', (req: AuthRequest, res: Response) => {
       return;
     }
 
-    const updated = queryOne<any>(`SELECT * FROM ${tableParam} WHERE id = ?`, [idParam]);
+    const updated = presentRow(queryOne<any>(`SELECT * FROM ${tableParam} WHERE id = ?`, [idParam]).data);
     // Log activity for update
-    if (updated.data) {
+    if (updated) {
       logActivity({
         table: tableParam,
         action: 'updated',
         entityId: idParam,
-        entityName: getEntityName(tableParam, updated.data),
+        entityName: getEntityName(tableParam, updated),
         userId: req.user?.id || null,
-        oldValues: oldRecord.data || null,
-        newValues: updated.data,
+        oldValues: presentRow(oldRecord.data),
+        newValues: updated,
         source: 'browser',
       });
     }
-    res.json(updated.data);
+    res.json(updated);
   }, { write: true });
 });
 
@@ -895,27 +920,19 @@ router.patch('/:table', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
+  return withAuth(req, res, tableParam, async () => {
     const data = normalizePayload(tableParam, req.body || {});
 
-    const tablesWithUpdatedAt = new Set(['clients', 'jobs', 'assets', 'items', 'invoices', 'profiles', 'issues', 'locations', 'kb_articles', 'company_settings']);
     if (tablesWithUpdatedAt.has(tableParam)) {
       data.updated_at = new Date().toISOString();
     }
 
-    if (!validateColumns(res, tableParam, Object.keys(data))) return;
-
-    let clause: string;
-    let params: any[];
-    try {
-      ({ clause, params } = buildWhereClause(req.query as Record<string, any>, tableParam));
-    } catch (err) {
-      if (err instanceof InvalidColumnError) {
-        res.status(400).json({ error: 'Invalid column name' });
-        return;
-      }
-      throw err;
+    assertExposedColumns(tableParam, Object.keys(data));
+    if (!Object.keys(data).length) {
+      return void res.status(400).json({ error: 'No fields specified for update' });
     }
+
+    const { clause, params } = buildWhereClause(req.query, tableParam);
     if (!clause) {
       res.status(400).json({ error: 'No filters specified for update' });
       return;
@@ -928,15 +945,14 @@ router.patch('/:table', (req: AuthRequest, res: Response) => {
 
     const sets = Object.keys(data).map(key => `${key} = ?`).join(', ');
     const values = [...Object.values(data), ...params];
-    const sql = `UPDATE ${tableParam} SET ${sets} ${clause}`;
-    const result = execute(sql, values);
+    const sql = `UPDATE ${tableParam} SET ${sets} ${clause} RETURNING *`;
+    const updated = queryAll<any>(sql, values);
 
-    if (result.error) {
-      res.status(500).json({ error: result.error.message });
+    if (updated.error) {
+      res.status(500).json({ error: updated.error.message });
       return;
     }
 
-    const updated = queryAll<any>(`SELECT * FROM ${tableParam} ${clause}`, params);
     // Log activity for each updated record
     (updated.data || []).forEach(record => {
       logActivity({
@@ -950,11 +966,11 @@ router.patch('/:table', (req: AuthRequest, res: Response) => {
         source: 'browser',
       });
     });
-    res.json(updated.data || []);
+    res.json((updated.data || []).map(presentRow));
   }, { write: true });
 });
 
-// Bulk delete with query filters (e.g., DELETE /invoice_lines?invoice_id.eq=xxx)
+// Bulk delete with equality filters.
 router.delete('/:table', (req: AuthRequest, res: Response) => {
   const tableParam = Array.isArray(req.params.table) ? req.params.table[0] : req.params.table;
   if (!tableParam || !allowedTables.has(tableParam)) {
@@ -962,35 +978,20 @@ router.delete('/:table', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
-    // Build WHERE clause from query params (e.g., invoice_id.eq=xxx)
-    const conditions: string[] = [];
-    const params: any[] = [];
-    
-    for (const [key, value] of Object.entries(req.query)) {
-      if (typeof value !== 'string') continue;
-      
-      if (key.endsWith('.eq')) {
-        const column = key.slice(0, -3);
-        // Only allow known safe column patterns
-        if (/^[a-z_]+$/i.test(column)) {
-          conditions.push(`${column} = ?`);
-          params.push(value);
-        }
-      }
+  return withAuth(req, res, tableParam, async () => {
+    if (Object.entries(req.query).some(([key, value]) => !key.endsWith('.eq') || typeof value !== 'string')) {
+      return void res.status(400).json({ error: 'Bulk delete requires equality filters' });
     }
-    
-    if (conditions.length === 0) {
+    const { clause, params } = buildWhereClause(req.query, tableParam);
+    if (!clause) {
       res.status(400).json({ error: 'No filter conditions specified for bulk delete' });
       return;
     }
     
-    const whereClause = conditions.join(' AND ');
-    
     // Fetch records before delete for activity logging
-    const oldRecords = queryAll<any>(`SELECT * FROM ${tableParam} WHERE ${whereClause}`, params);
+    const oldRecords = queryAll<any>(`SELECT * FROM ${tableParam} ${clause}`, params);
     
-    const result = execute(`DELETE FROM ${tableParam} WHERE ${whereClause}`, params);
+    const result = execute(`DELETE FROM ${tableParam} ${clause}`, params);
 
     if (result.error) {
       res.status(500).json({ error: result.error.message });
@@ -1024,7 +1025,7 @@ router.delete('/:table/:id', (req: AuthRequest, res: Response) => {
     return;
   }
 
-  withAuth(req, res, tableParam, async () => {
+  return withAuth(req, res, tableParam, async () => {
     // Fetch record before delete for activity logging
     const oldRecord = queryOne<any>(`SELECT * FROM ${tableParam} WHERE id = ?`, [idParam]);
     
@@ -1053,15 +1054,54 @@ router.delete('/:table/:id', (req: AuthRequest, res: Response) => {
   }, { write: true });
 });
 
-router.post('/rpc/:function', (req: AuthRequest, res: Response) => {
+router.post('/rpc/:function', authMiddleware, async (req: AuthRequest, res: Response) => {
   const { function: fn } = req.params;
-  const authenticated = req.headers.authorization;
-  if (!authenticated) {
-    res.status(401).json({ error: 'No token provided' });
-    return;
-  }
 
   switch (fn) {
+    case 'search_records': {
+      const term = String(req.body?.term || '').trim().slice(0, 100);
+      if (!term) return void res.json([]);
+      const matches: { name: string; href: string }[] = [];
+      const sources = [
+        ['jobs', 'jobs', "coalesce(job_number || ' · ', '') || name"],
+        ['clients', 'clients', 'name'],
+        ['contacts', 'contacts', 'name', "name || ' ' || coalesce(email, '')"],
+        ['invoices', 'invoices', 'invoice_number'],
+        ['items', 'inventory', "coalesce(sku || ' · ', '') || name"],
+        ['assets', 'assets', "coalesce(asset_tag || ' · ', '') || name"],
+        ['vendors', 'vendors', 'name'],
+        ['issues', 'issues', 'title'],
+        ['locations', 'locations', 'name'],
+        ['kb_articles', 'knowledge-base', 'title'],
+        ['bank_accounts', 'banking', 'name'],
+        ['profiles', 'team', "coalesce(nullif(full_name, ''), email)", "coalesce(full_name, '') || ' ' || email"],
+      ];
+      for (const [table, route, label, search = label] of sources) {
+        const permission = await getUserPermission(req.user!.id, tableResourceMap[table]);
+        if (permission !== 'read' && permission !== 'write') continue;
+        const rows = queryAll<{ id: string; name: string }>(
+          `SELECT id, ${label} AS name, instr(lower(${search}), lower(?)) AS position
+           FROM ${table} WHERE position > 0 ORDER BY position, name, id LIMIT 5`,
+          [term],
+        );
+        if (rows.error) return void res.status(500).json({ error: 'Search failed' });
+        for (const row of rows.data || []) matches.push({ name: row.name, href: `/${route}/${encodeURIComponent(row.id)}` });
+      }
+      res.json(matches);
+      break;
+    }
+    case 'my_access': {
+      const role = queryOne(
+        `SELECT r.id, r.name, r.description, r.is_system FROM roles r
+         JOIN user_roles u ON u.role_id = r.id WHERE u.user_id = ?`, [req.user!.id],
+      );
+      const permissions = queryAll<{ name: string; permission: string }>(
+        `SELECT r.name, p.permission FROM user_roles u JOIN role_permissions p ON u.role_id = p.role_id
+         JOIN resources r ON r.id = p.resource_id WHERE u.user_id = ?`, [req.user!.id],
+      );
+      res.json({ role: role.data, permissions: Object.fromEntries((permissions.data || []).map(p => [p.name, p.permission])) });
+      break;
+    }
     case 'is_setup_complete':
       {
         const result = queryOne<{ setup_completed: number }>('SELECT setup_completed FROM company_settings LIMIT 1');
@@ -1069,24 +1109,12 @@ router.post('/rpc/:function', (req: AuthRequest, res: Response) => {
       }
       break;
     case 'can_read':
-    case 'can_write':
-      {
-        const { _resource_name } = req.body;
-        const ignoringResult = queryOne<{ permission: string }>(
-          `SELECT rp.permission
-           FROM user_roles ur
-           JOIN role_permissions rp ON rp.role_id = ur.role_id
-           JOIN resources r ON r.id = rp.resource_id
-           WHERE ur.user_id = ? AND r.name = ?`,
-          [req.user?.id, _resource_name],
-        );
-
-        const permission = ignoringResult.data?.permission;
-        const isWritable = permission === 'write';
-        const isReadable = permission !== 'none';
-        res.json(fn === 'can_write' ? isWritable : isReadable);
-      }
+    case 'can_write': {
+      const resource = req.body?._resource_name;
+      const permission = typeof resource === 'string' ? await getUserPermission(req.user!.id, resource) : 'none';
+      res.json(permission === 'write' || (fn === 'can_read' && permission === 'read'));
       break;
+    }
     default:
       res.status(404).json({ error: `Unknown function: ${fn}` });
   }

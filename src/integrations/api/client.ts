@@ -10,11 +10,9 @@ const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
 // Token management
 let authToken: string | null = localStorage.getItem('auth_token');
 let authStateListeners: ((event: string, session: any) => void)[] = [];
-let sessionExpiredHandled = false;
 
 function setAuthToken(token: string | null) {
   authToken = token;
-  if (token) sessionExpiredHandled = false;
   if (token) {
     localStorage.setItem('auth_token', token);
   } else {
@@ -32,43 +30,36 @@ function getAuthHeaders(): Record<string, string> {
   return headers;
 }
 
-// Handle a 401 from any request: tear down the session, notify listeners so
-// ProtectedRoute redirects to /login, and let the user know why. Deduped so a
-// burst of concurrent 401s (e.g. several in-flight requests) only fires once.
-function handleUnauthorized() {
-  if (!authToken) return;
-  if (sessionExpiredHandled) return;
-  sessionExpiredHandled = true;
-
+function handleUnauthorized(authorization: string | null) {
+  // Ignore 401s for a session that has already ended or been replaced.
+  if (!authToken || authorization !== `Bearer ${authToken}`) return;
   try {
-    const here = window.location.pathname + window.location.search;
-    if (!here.startsWith('/login') && !here.startsWith('/signup')) {
-      sessionStorage.setItem('post_login_redirect', here);
+    const { pathname, search, hash } = window.location;
+    if (!['/login', '/signup', '/forgot-password', '/reset-password'].includes(pathname)) {
+      sessionStorage.setItem('post_login_redirect', pathname + search + hash);
     }
   } catch {
-    // sessionStorage unavailable (e.g. privacy mode) - not worth failing over
+    // The user can still sign in if sessionStorage is unavailable.
   }
 
   setAuthToken(null);
   authStateListeners.forEach((l) => l('SIGNED_OUT', null));
   toast.error('Your session has expired. Please sign in again.');
-
-  setTimeout(() => {
-    sessionExpiredHandled = false;
-  }, 2000);
 }
 
-// Fetch wrapper for call sites that need direct access to the Response
-// (blobs, custom status handling) instead of the QueryBuilder. Attaches the
-// bearer token automatically and reacts to 401s the same way QueryBuilder does.
-export async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
-  const url = path.startsWith('http') ? path : `${API_URL}${path.startsWith('/') ? path : `/${path}`}`;
-  const headers = new Headers(options.headers || {});
-  if (authToken && !headers.has('Authorization')) {
+// Authenticated requests share expiration handling. Public account endpoints do not send the bearer token.
+export async function apiFetch(path: string, options: RequestInit & { authenticated?: boolean } = {}): Promise<Response> {
+  const { authenticated = true, headers: requestHeaders, ...requestOptions } = options;
+  const absolute = /^https?:\/\//i.test(path);
+  const url = absolute ? path : `${API_URL}${path.startsWith('/') ? path : `/${path}`}`;
+  const useSession = authenticated && (!absolute || url.startsWith(`${API_URL}/`));
+  const headers = new Headers(requestHeaders);
+  if (useSession && authToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  const response = await fetch(url, { ...options, headers });
-  if (response.status === 401) handleUnauthorized();
+  const authorization = headers.get('Authorization');
+  const response = await fetch(url, { ...requestOptions, headers });
+  if (useSession && response.status === 401) handleUnauthorized(authorization);
   return response;
 }
 
@@ -96,9 +87,10 @@ class QueryBuilder<T = any> {
     this.queryParams = new URLSearchParams();
   }
 
-  select(fields: string = '*', options?: { count?: 'exact' }): this {
+  select(fields: string = '*', options?: { count?: 'exact'; head?: boolean }): this {
     this.selectFields = fields;
     this.queryParams.set('select', fields);
+    if (options?.head) this.limit(0);
     if (options?.count) {
       this.countType = options.count;
       this.queryParams.set('count', options.count);
@@ -252,23 +244,23 @@ class QueryBuilder<T = any> {
 
       if (this.method === 'GET') {
         const queryString = this.queryParams.toString();
-        url = `${API_URL}/${this.table}${queryString ? `?${queryString}` : ''}`;
+        url = `/${this.table}${queryString ? `?${queryString}` : ''}`;
         options.method = 'GET';
       } else if (this.method === 'POST') {
-        url = `${API_URL}/${this.table}`;
+        url = `/${this.table}`;
         options.method = 'POST';
         options.body = JSON.stringify(this.body);
       } else if (this.method === 'PATCH') {
         if (this.recordId) {
-          url = `${API_URL}/${this.table}/${this.recordId}`;
+          url = `/${this.table}/${this.recordId}`;
         } else {
           // Get ID from eq filter or fallback to filtered update
           const idEq = this.queryParams.get('id.eq');
           const queryString = this.queryParams.toString();
           if (idEq) {
-            url = `${API_URL}/${this.table}/${idEq}`;
+            url = `/${this.table}/${idEq}`;
           } else if (queryString) {
-            url = `${API_URL}/${this.table}?${queryString}`;
+            url = `/${this.table}?${queryString}`;
           } else {
             return { data: null, error: { message: 'No filters specified for update' } };
           }
@@ -277,16 +269,16 @@ class QueryBuilder<T = any> {
         options.body = JSON.stringify(this.body);
       } else if (this.method === 'DELETE') {
         if (this.recordId) {
-          url = `${API_URL}/${this.table}/${this.recordId}`;
+          url = `/${this.table}/${this.recordId}`;
         } else {
           const idEq = this.queryParams.get('id.eq');
           if (idEq) {
-            url = `${API_URL}/${this.table}/${idEq}`;
+            url = `/${this.table}/${idEq}`;
           } else {
             // Support bulk delete with filters (e.g., .delete().eq('invoice_id', xxx))
             const queryString = this.queryParams.toString();
             if (queryString) {
-              url = `${API_URL}/${this.table}?${queryString}`;
+              url = `/${this.table}?${queryString}`;
             } else {
               return { data: null, error: { message: 'No ID or filter specified for delete' } };
             }
@@ -297,11 +289,10 @@ class QueryBuilder<T = any> {
         return { data: null, error: { message: 'Invalid method' } };
       }
 
-      const response = await fetch(url, options);
+      const response = await apiFetch(url, options);
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({ error: response.statusText }));
-        if (response.status === 401) handleUnauthorized();
         return { data: null, error: { message: errorData.error || response.statusText } };
       }
 
@@ -359,17 +350,14 @@ class StorageClient {
       // Pass the desired path/filename
       formData.append('path', path);
 
-      const response = await fetch(`${API_URL}/storage/${this.bucket}`, {
+      const response = await apiFetch(`/storage/${this.bucket}`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${authToken}`,
-        },
         body: formData,
       });
 
       if (!response.ok) {
-        const error = await response.json();
-        return { data: null, error };
+        const error = await response.json().catch(()=>null);
+        return { data:null, error:{message:error?.error || 'Upload failed.'} };
       }
 
       const data = await response.json();
@@ -384,10 +372,11 @@ class StorageClient {
       for (const path of paths) {
         // Encode the path properly for URLs
         const encodedPath = encodeURIComponent(path);
-        await fetch(`${API_URL}/storage/${this.bucket}/${encodedPath}`, {
+        const response = await apiFetch(`/storage/${this.bucket}/${encodedPath}`, {
           method: 'DELETE',
           headers: getAuthHeaders(),
         });
+        if (!response.ok) throw new Error('Unable to remove the file.');
       }
       return { error: null };
     } catch (error) {
@@ -412,6 +401,7 @@ const auth = {
     try {
       const response = await fetch(`${API_URL}/auth/login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
@@ -443,7 +433,7 @@ const auth = {
 
   async signUp({ email, password, options }: { email: string; password: string; options?: { data?: { full_name?: string } } }) {
     try {
-      const response = await fetch(`${API_URL}/auth/users`, {
+      const response = await apiFetch('/auth/users', {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify({ 
@@ -465,12 +455,13 @@ const auth = {
     }
   },
 
-  async acceptInvite(token: string, password: string) {
+  async acceptInvite(token: string, password: string, fullName?: string) {
     try {
       const response = await fetch(`${API_URL}/auth/accept-invite`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token, password }),
+        body: JSON.stringify({ token, password, full_name: fullName }),
       });
 
       if (!response.ok) {
@@ -501,21 +492,23 @@ const auth = {
   async signOut() {
     setAuthToken(null);
     authStateListeners.forEach(listener => listener('SIGNED_OUT', null));
+    await fetch(`${API_URL}/auth/logout`, { method: 'POST', credentials: 'include' }).catch(() => null);
     return { error: null };
   },
 
   async getSession() {
-    if (!authToken) {
+    const token = authToken;
+    if (!token) {
       return { data: { session: null }, error: null };
     }
 
     try {
-      const response = await fetch(`${API_URL}/auth/session`, {
+      const response = await apiFetch('/auth/session', {
+        credentials: 'include',
         headers: getAuthHeaders(),
       });
 
-      if (!response.ok) {
-        setAuthToken(null);
+      if (!response.ok || token !== authToken) {
         return { data: { session: null }, error: null };
       }
 
@@ -523,7 +516,7 @@ const auth = {
       return { 
         data: { 
           session: { 
-            access_token: authToken, 
+            access_token: token,
             user: data.user 
           } 
         }, 
@@ -541,15 +534,27 @@ const auth = {
   },
 
   async resetPasswordForEmail(email: string) {
-    // Not implemented for local auth - would need email service
-    console.warn('Password reset not implemented for local auth');
-    return { data: {}, error: null };
+    try {
+      const response = await apiFetch('/auth/recover', {
+        method: 'POST',
+        authenticated: false,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({ error: response.statusText }));
+        return { data: {}, error: { message: error.error || response.statusText } };
+      }
+      return { data: {}, error: null };
+    } catch (error) {
+      return { data: {}, error: { message: (error as Error).message } };
+    }
   },
 
   async updateUser(updates: { password?: string }) {
     if (updates.password) {
       try {
-        const response = await fetch(`${API_URL}/auth/change-password`, {
+        const response = await apiFetch('/auth/change-password', {
           method: 'POST',
           headers: getAuthHeaders(),
           body: JSON.stringify({ 
@@ -599,7 +604,7 @@ const auth = {
 // RPC function caller
 async function rpc<T = any>(fn: string, params?: Record<string, any>): Promise<ApiResponse<T>> {
   try {
-    const response = await fetch(`${API_URL}/rpc/${fn}`, {
+    const response = await apiFetch(`/rpc/${fn}`, {
       method: 'POST',
       headers: getAuthHeaders(),
       body: JSON.stringify(params || {}),
@@ -621,7 +626,7 @@ async function rpc<T = any>(fn: string, params?: Record<string, any>): Promise<A
 const functions = {
   async invoke(name: string, options?: { body?: any }) {
     try {
-      const response = await fetch(`${API_URL}/functions/${name}`, {
+      const response = await apiFetch(`/functions/${name}`, {
         method: 'POST',
         headers: getAuthHeaders(),
         body: JSON.stringify(options?.body || {}),

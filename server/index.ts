@@ -1,9 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-import { readFileSync, existsSync } from 'fs';
+import { join } from 'path';
 import { initializeDatabase, closeDatabase } from './db/database.js';
 import { startBackupSchedule } from './utils/backup.js';
 import authRoutes from './routes/auth.js';
@@ -13,9 +11,8 @@ import billImportRoutes from './routes/bill-import.js';
 import functionsRoutes from './routes/functions.js';
 import externalApiRoutes from './routes/external-api.js';
 import mailRoutes from './routes/mail.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+import workspaceRoutes from './routes/workspace.js';
+import billingRoutes from './routes/billing.js';
 
 // Refuse to boot in production with a missing or well-known placeholder
 // JWT secret - continuing would mean anyone could forge valid session tokens.
@@ -71,6 +68,7 @@ const corsOptions = {
     callback(new Error('Not allowed by CORS')); // useful when debugging
   },
   credentials: true,
+  exposedHeaders: ['Content-Range'],
   optionsSuccessStatus: 204,
 };
 
@@ -95,47 +93,32 @@ app.get('/api/health', (req, res) => {
 // Rate limit only the sensitive auth actions (credential submission / invite
 // acceptance). The session check is polled on every app load and focus, so
 // throttling the whole /api/auth router would sign active users out.
-app.use('/api/auth/login', authLimiter);
-app.use('/api/auth/accept-invite', authLimiter);
+app.use(['/api/auth/login', '/api/auth/accept-invite', '/api/auth/accept', '/api/auth/recover'], authLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/storage', storageRoutes);
 app.use('/api/bill-import', billImportRoutes);
 app.use('/api/functions', functionsRoutes);
+app.use('/api/functions/workspace', workspaceRoutes);
+app.use('/api/functions/workspace', billingRoutes);
 app.use('/api/external', externalApiRoutes);
 app.use('/api/mail', mailRoutes);
 app.use('/api', crudRoutes);
 
 // Serve static frontend in production
 if (process.env.NODE_ENV === 'production') {
-  // In production with tsx, __dirname is in /app/server, dist is at /app/dist
   const distPath = join(process.cwd(), 'dist');
   console.log(`Serving static files from: ${distPath}`);
   
-  app.use(express.static(distPath));
-}
-
-// SPA fallback - must be after all routes but before error handler
-// This catches all unmatched GET requests and serves index.html
-if (process.env.NODE_ENV === 'production') {
-  const distPath = join(process.cwd(), 'dist');
+  // The app's /assets route shares a name with Vite's build directory.
+  app.use(express.static(distPath, { redirect: false }));
   const indexPath = join(distPath, 'index.html');
-  
-  // Read index.html once at startup
-  let indexHtml: string;
-  try {
-    indexHtml = readFileSync(indexPath, 'utf-8');
-    console.log(`Loaded index.html (${indexHtml.length} bytes)`);
-  } catch (err) {
-    console.error(`Failed to read index.html from ${indexPath}:`, err);
-    indexHtml = '<!DOCTYPE html><html><body>Error loading app</body></html>';
-  }
-  
-  // 404 handler that serves SPA for non-API routes
+
+  // Resolve the current entrypoint for deep links after a frontend deployment.
   app.use((req: express.Request, res: express.Response, next: express.NextFunction) => {
     // Check if this is an actual API route (must be /api/ not just starting with /api)
     const isApiRoute = req.path === '/api' || req.path.startsWith('/api/');
-    if (req.method === 'GET' && !isApiRoute) {
-      res.type('html').send(indexHtml);
+    if (req.method === 'GET' && !isApiRoute && req.accepts('html') && !/^\/assets\/.*\.(js|css|woff2)$/.test(req.path)) {
+      res.sendFile(indexPath, { headers: { 'Cache-Control': 'no-cache' } });
     } else {
       next();
     }
@@ -143,7 +126,8 @@ if (process.env.NODE_ENV === 'production') {
 }
 
 // Error handling middleware
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+app.use((err: Error & {status?:number}, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(err);
   console.error('Error:', err);
   res.status(err.status || 500).json({
     error: err.message || 'Internal server error'

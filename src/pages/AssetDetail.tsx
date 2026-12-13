@@ -10,8 +10,12 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
-import { useBranding } from "@/contexts/BrandingContext";
-import { formatDisplayDate, parseDateOnly } from "@/lib/dates";
+import { useBranding } from '@/contexts/BrandingContext';
+import { useRecordMode } from '@/hooks/useWorkspace';
+import { Facts, RecordOverview } from '@/components/shared/RecordOverview';
+import { EmptyState } from '@/components/shared/Workspace';
+import { displayDate } from '@/lib/formatting';
+import { formatDisplayDate, parseDateOnly } from '@/lib/dates';
 import LocationSelector from "@/components/LocationSelector";
 import {
   ArrowLeft,
@@ -80,7 +84,6 @@ export default function AssetDetail() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const { user } = useAuth();
-  const { formatCurrency } = useBranding();
   const isNew = id === "new";
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
@@ -254,7 +257,8 @@ export default function AssetDetail() {
       // Delete from storage
       const filePath = doc.file_url.split("/documents/")[1];
       if (filePath) {
-        await supabase.storage.from("documents").remove([filePath]);
+        const result = await supabase.storage.from("documents").remove([decodeURIComponent(filePath)]);
+        if (result.error) throw result.error;
       }
 
       // Delete from database
@@ -396,10 +400,14 @@ export default function AssetDetail() {
         }
 
         toast({ title: "Success", description: "Asset updated" });
+        mode.done();
       }
     }
     setSaving(false);
   }
+
+  const {formatCurrency} = useBranding();
+  const mode = useRecordMode('assets',asset.name);
 
   const formatDate = (dateStr: string) => {
     return parseDateOnly(dateStr.slice(0, 10)).toLocaleDateString("en-AU", {
@@ -414,27 +422,27 @@ export default function AssetDetail() {
   const getHistoryIcon = (eventType: string) => {
     switch (eventType) {
       case "created":
-        return <Package className="h-4 w-4 text-green-500 dark:text-green-400" />;
+        return <Package className="h-4 w-4 text-green-500" />;
       case "updated":
-        return <RefreshCw className="h-4 w-4 text-blue-500 dark:text-blue-400" />;
+        return <RefreshCw className="h-4 w-4 text-blue-500" />;
       case "maintenance":
-        return <Wrench className="h-4 w-4 text-amber-500 dark:text-amber-400" />;
+        return <Wrench className="h-4 w-4 text-amber-500" />;
       case "issue":
-        return <AlertCircle className="h-4 w-4 text-red-500 dark:text-red-400" />;
+        return <AlertCircle className="h-4 w-4 text-red-500" />;
       case "issue_open":
-        return <Bug className="h-4 w-4 text-red-500 dark:text-red-400" />;
+        return <Bug className="h-4 w-4 text-red-500" />;
       case "issue_resolved":
-        return <CheckCircle className="h-4 w-4 text-green-500 dark:text-green-400" />;
+        return <CheckCircle className="h-4 w-4 text-green-500" />;
       case "issue_closed":
         return <CheckCircle className="h-4 w-4 text-muted-foreground" />;
       case "issue_in_progress":
-        return <Bug className="h-4 w-4 text-amber-500 dark:text-amber-400" />;
+        return <Bug className="h-4 w-4 text-amber-500" />;
       case "image_updated":
-        return <Image className="h-4 w-4 text-purple-500 dark:text-purple-400" />;
+        return <Image className="h-4 w-4 text-purple-500" />;
       case "document_added":
-        return <FileText className="h-4 w-4 text-blue-500 dark:text-blue-400" />;
+        return <FileText className="h-4 w-4 text-blue-500" />;
       case "document_removed":
-        return <FileText className="h-4 w-4 text-red-500 dark:text-red-400" />;
+        return <FileText className="h-4 w-4 text-red-500" />;
       default:
         return <History className="h-4 w-4 text-muted-foreground" />;
     }
@@ -475,6 +483,32 @@ export default function AssetDetail() {
 
   // History to display (5 or all) - now uses combined history
   const displayedHistory = showAllHistory ? combinedHistory : combinedHistory.slice(0, 5);
+  const client = clients.find(c=>c.id===asset.assigned_client_id);
+  if (mode.overview) return <RecordOverview back={mode.back} label="Assets" title={asset.name} status={asset.status}
+    edit={mode.writable?mode.edit:null} actions={mode.canWrite('issues') && <Button asChild variant="outline"><Link to={`/issues/new?asset=${id}`}>Log issue</Link></Button>}>
+    <div className="grid items-start gap-4 lg:grid-cols-2">
+      <Facts title="Equipment details" image={asset.image_url} values={{
+        Tag:asset.asset_tag,Type:asset.asset_type,Serial:asset.serial_number,Firmware:asset.current_firmware,
+        Location:asset.location_id?<Link className="quiet-link" to={`/locations/${asset.location_id}`}>View site →</Link>:asset.location,
+        Client:client?<Link className="quiet-link" to={`/clients/${client.id}`}>{client.name}</Link>:'Unassigned',
+        Purchased:`${displayDate(asset.purchase_date)} · ${formatCurrency(asset.purchase_cost)}`,Warranty:displayDate(asset.warranty_end),
+        'Rental rate':`${formatCurrency(asset.default_rental_rate)} / ${asset.default_billing_frequency || 'monthly'}`,
+        Description:asset.description,Notes:asset.notes,
+      }} />
+      <div className="min-w-0 space-y-4">
+        <section className="panel divide-y">
+          <div className="panel-heading"><h2 className="section-title">Rentals</h2>{activeRental && 'On hire'}</div>
+          {!jobAssets.length && <EmptyState title="No rentals yet" />}
+          {jobAssets.map(r=><Link key={r.id} to={`/jobs/${r.job_id}?tab=assets`} className="quiet-link block p-4">{r.jobs?.name} · {displayDate(r.rental_start_date)} · {formatCurrency(r.rental_rate)}</Link>)}
+        </section>
+        <section className="panel divide-y">
+          <div className="panel-heading"><h2 className="section-title">Documents & activity</h2></div>
+          {assetDocuments.map(doc=><a key={doc.id} href={doc.file_url} target="_blank" rel="noreferrer" className="quiet-link block break-all p-4">{doc.name} ↗</a>)}
+          {combinedHistory.map(h=><div className="p-4" key={h.id}>{h.issueId?<Link className="quiet-link" to={`/issues/${h.issueId}`}>{h.description}</Link>:h.description}<p className="text-xs text-muted-foreground">{displayDate(h.date)}</p></div>)}
+        </section>
+      </div>
+    </div>
+  </RecordOverview>;
 
   const getSeverityBadge = (severity: string) => {
     switch (severity) {
@@ -510,7 +544,7 @@ export default function AssetDetail() {
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" size="icon" asChild>
-          <Link to="/assets">
+          <Link aria-label="Cancel" to={isNew?mode.back:`/assets/${id}`} onClick={()=>!isNew && fetchAsset()}>
             <ArrowLeft className="h-4 w-4" />
           </Link>
         </Button>
@@ -581,7 +615,7 @@ export default function AssetDetail() {
                     className="flex items-center justify-between p-3 border rounded-lg hover:bg-muted/50"
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <FileText className="h-8 w-8 text-red-500 dark:text-red-400 flex-shrink-0" />
+                      <FileText className="h-8 w-8 text-red-500 flex-shrink-0" />
                       <div className="min-w-0">
                         <p className="font-medium text-sm truncate">{doc.name}</p>
                         <p className="text-xs text-muted-foreground">
@@ -635,11 +669,11 @@ export default function AssetDetail() {
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>Asset Tag *</Label>
-                <Input value={asset.asset_tag} onChange={(e) => setAsset({ ...asset, asset_tag: e.target.value })} />
+                <Input aria-label="Asset tag" value={asset.asset_tag} onChange={(e) => setAsset({ ...asset, asset_tag: e.target.value })} />
               </div>
               <div className="space-y-2">
                 <Label>Type</Label>
-                <Input
+                <Input aria-label="Type"
                   value={asset.asset_type || ""}
                   onChange={(e) => setAsset({ ...asset, asset_type: e.target.value })}
                 />
@@ -647,11 +681,11 @@ export default function AssetDetail() {
             </div>
             <div className="space-y-2">
               <Label>Name *</Label>
-              <Input value={asset.name} onChange={(e) => setAsset({ ...asset, name: e.target.value })} />
+              <Input aria-label="Name" value={asset.name} onChange={(e) => setAsset({ ...asset, name: e.target.value })} />
             </div>
             <div className="space-y-2">
               <Label>Serial Number</Label>
-              <Input
+              <Input aria-label="Serial number"
                 value={asset.serial_number || ""}
                 onChange={(e) => setAsset({ ...asset, serial_number: e.target.value })}
               />
@@ -659,7 +693,7 @@ export default function AssetDetail() {
             <div className="space-y-2">
               <Label>Status</Label>
               <Select value={asset.status} onValueChange={(v: any) => setAsset({ ...asset, status: v })}>
-                <SelectTrigger>
+                <SelectTrigger aria-label="Status">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -675,7 +709,7 @@ export default function AssetDetail() {
                 value={asset.assigned_client_id || "none"}
                 onValueChange={(v) => setAsset({ ...asset, assigned_client_id: v === "none" ? null : v })}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="Assigned client">
                   <SelectValue placeholder="None" />
                 </SelectTrigger>
                 <SelectContent>
@@ -688,7 +722,7 @@ export default function AssetDetail() {
                 </SelectContent>
               </Select>
               {asset.assigned_client_id && (
-                <p className="text-xs text-amber-600 dark:text-amber-400">Assigned assets cannot be rented out to jobs</p>
+                <p className="text-xs text-amber-600">Assigned assets cannot be rented out to jobs</p>
               )}
             </div>
             <LocationSelector
@@ -709,7 +743,7 @@ export default function AssetDetail() {
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <Label>Purchase Date</Label>
-              <Input
+              <Input aria-label="Purchase date"
                 type="date"
                 value={asset.purchase_date || ""}
                 onChange={(e) => setAsset({ ...asset, purchase_date: e.target.value || null })}
@@ -717,7 +751,7 @@ export default function AssetDetail() {
             </div>
             <div className="space-y-2">
               <Label>Purchase Cost</Label>
-              <Input
+              <Input aria-label="Purchase cost"
                 type="number"
                 step="0.01"
                 value={asset.purchase_cost || ""}
@@ -726,7 +760,7 @@ export default function AssetDetail() {
             </div>
             <div className="space-y-2">
               <Label>Warranty End</Label>
-              <Input
+              <Input aria-label="Warranty end"
                 type="date"
                 value={asset.warranty_end || ""}
                 onChange={(e) => setAsset({ ...asset, warranty_end: e.target.value || null })}
@@ -734,7 +768,7 @@ export default function AssetDetail() {
             </div>
             <div className="space-y-2">
               <Label>Current Firmware</Label>
-              <Input
+              <Input aria-label="Current firmware"
                 value={asset.current_firmware || ""}
                 onChange={(e) => setAsset({ ...asset, current_firmware: e.target.value })}
               />
@@ -752,7 +786,7 @@ export default function AssetDetail() {
             </p>
             <div className="space-y-2">
               <Label>Default Rental Rate</Label>
-              <Input
+              <Input aria-label="Default rental rate"
                 type="number"
                 step="0.01"
                 placeholder="e.g. 100.00"
@@ -766,7 +800,7 @@ export default function AssetDetail() {
                 value={asset.default_billing_frequency || "monthly"}
                 onValueChange={(v) => setAsset({ ...asset, default_billing_frequency: v })}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="Default billing frequency">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -877,7 +911,7 @@ export default function AssetDetail() {
                           {formatCurrency(ja.rental_rate)}/{ja.billing_frequency}
                           <span className="mx-2">•</span>
                           {formatDisplayDate(ja.rental_start_date)} to {ja.rental_end_date ? formatDisplayDate(ja.rental_end_date) : "ongoing"}
-                          {!ja.is_active && <span className="ml-2 text-amber-600 dark:text-amber-400">(Inactive)</span>}
+                          {!ja.is_active && <span className="ml-2 text-amber-600">(Inactive)</span>}
                         </div>
                       </div>
                       <div className="text-sm text-muted-foreground">Next invoice: {ja.next_invoice_date ? formatDisplayDate(ja.next_invoice_date) : "N/A"}</div>

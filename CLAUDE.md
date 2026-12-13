@@ -1,6 +1,6 @@
 # CLAUDE.md — guidance for AI coding agents
 
-Client Flow is a business-management app: a React/Vite frontend with a local
+WattleDesk is a business-management app: a React/Vite frontend with a local
 Express/SQLite (better-sqlite3) backend. The frontend talks to the backend
 through a **Supabase-compatible client shim** (`src/integrations/api/client.ts`),
 so app code reads like Supabase but there is no Supabase at runtime.
@@ -27,7 +27,7 @@ Frontend (React/Vite :8080)  <-->  Backend (Express/SQLite :3001)
   (Supabase-compatible shim)         ├── index.ts            app wiring, CORS, rate limiting
                                      ├── db/{schema.sql, seed.sql, database.ts, columns.ts}
                                      ├── routes/{auth,crud,storage,functions,
-                                     │           external-api,bill-import,mail}.ts
+                                     │           external-api,bill-import,mail,workspace,billing}.ts
                                      ├── middleware/auth.ts   JWT + permissions
                                      └── utils/{numbering,activityLogger,email}.ts
 mcp-server/   local MCP server exposing the external API to AI agents
@@ -44,9 +44,9 @@ validating it.
 
 - Auth is JWT (`middleware/auth.ts`); `authMiddleware` re-checks the user is
   active on every request. Passwords are bcrypt.
-- Onboarding is **invite-based**: `POST /auth/users` (requires `team:write`)
-  creates a user with an invite token; `POST /auth/accept-invite` sets the
-  password. Login never auto-creates passwords.
+- Only the seeded owner can set a password during first sign-in.
+  `POST /api/auth/users` and `/api/auth/invite` require `team:write`. Invited
+  users set a password via `/api/auth/accept-invite` using a single-use link.
 - The external API (`/api/external`, `routes/external-api.ts`) authenticates
   with hashed API keys and is gated by the key's **scopes** AND the owning
   user's role. Keys are created at `/api-keys`.
@@ -56,8 +56,9 @@ validating it.
 
 Invoice/job numbers come from atomic counters in `company_settings`, allocated
 via `server/utils/numbering.ts` (`allocateInvoiceNumber` / `allocateJobNumber`)
-inside a transaction. The frontend reserves a number at save time via
-`POST /api/functions/allocate-invoice-number`. Do NOT generate numbers with
+inside a transaction. The job form allocates on save via `POST /api/functions/allocate-job-number`;
+invoice drafts allocate inside `POST /api/functions/workspace/save-invoice`.
+Previews do not advance the counters. Do NOT generate numbers with
 `COUNT(*)` or a client-side read-modify-write — both reuse/collide.
 
 ## Project structure (frontend)

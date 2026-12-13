@@ -42,7 +42,7 @@ export const entityNameColumn: Record<string, string> = {
   kb_articles: 'title',
   kb_attachments: 'file_name',
   estimates: 'estimate_number',
-  company_settings: 'company_name',
+  company_settings: 'name',
 };
 
 export type ActivitySource = 'browser' | 'api' | 'system';
@@ -77,6 +77,7 @@ export function logActivity(params: LogActivityParams): void {
   } = params;
 
   if (!loggedTables.has(table)) return;
+  const omitSecrets = (key: string, value: unknown) => ['password_hash', 'key_hash', 'invite_token'].includes(key) ? undefined : value;
 
   const id = uuidv4();
   const description = `${action.toUpperCase()} ${table}`;
@@ -93,8 +94,8 @@ export function logActivity(params: LogActivityParams): void {
       entityName,
       action,
       description,
-      oldValues ? JSON.stringify(oldValues) : null,
-      newValues ? JSON.stringify(newValues) : null,
+      oldValues ? JSON.stringify(oldValues,omitSecrets) : null,
+      newValues ? JSON.stringify(newValues,omitSecrets) : null,
       userId,
       source,
       apiKeyId,

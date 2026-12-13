@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { supabase } from '@/integrations/supabase/client';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, Save, Plus, Check, ChevronsUpDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -35,10 +35,14 @@ import {
   CommandList,
 } from '@/components/ui/command';
 import { useConfirm } from '@/components/ConfirmDialog';
+import { setPrimaryAffiliation, useRefreshContacts } from '@/components/PrimaryContactSelector';
+import { ErrorState, LoadingState, PageHeader, StatusBadge } from '@/components/shared/Workspace';
 import { useToast } from '@/hooks/use-toast';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { supabase } from '@/integrations/supabase/client';
 import { formatDisplayDate, todayLocal } from '@/lib/dates';
 import { cn } from '@/lib/utils';
-import { ArrowLeft, Save, Plus, Check, ChevronsUpDown } from 'lucide-react';
 import type { Tables } from '@/integrations/supabase/types';
 
 type Affiliation = Tables<'contact_affiliations'>;
@@ -63,17 +67,29 @@ const emptyContact = {
 
 export default function ContactDetail() {
   const { id } = useParams();
+  return <ContactRecord key={id} id={id} />;
+}
+
+function ContactRecord({ id }: { id: string }) {
   const navigate = useNavigate();
   const { toast } = useToast();
   const confirm = useConfirm();
+  const { canRead, canWrite } = usePermissions();
+  const writable = canWrite('clients');
+  const vendorWritable = writable && canWrite('vendors');
+  const refreshContacts = useRefreshContacts();
   const isNew = id === 'new';
 
   const [loading, setLoading] = useState(!isNew);
+  const [loadError, setLoadError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [contact, setContact] = useState(emptyContact);
+  const { back } = useWorkspace(isNew ? undefined : contact.name);
 
   const [affiliations, setAffiliations] = useState<AffiliationWithOrg[]>([]);
   const [affiliationsLoading, setAffiliationsLoading] = useState(false);
+  const [affiliationsError, setAffiliationsError] = useState(false);
+  const [updatingAffiliation, setUpdatingAffiliation] = useState(false);
 
   // Add Affiliation dialog state
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -110,6 +126,8 @@ export default function ContactDetail() {
   }, [dialogOpen]);
 
   async function fetchContact() {
+    setLoading(true);
+    setLoadError(false);
     const { data, error } = await supabase
       .from('contacts')
       .select('*')
@@ -117,8 +135,8 @@ export default function ContactDetail() {
       .single();
 
     if (error || !data) {
-      toast({ title: 'Error', description: 'Contact not found', variant: 'destructive' });
-      navigate('/contacts');
+      setLoadError(true);
+      setLoading(false);
       return;
     }
 
@@ -134,13 +152,16 @@ export default function ContactDetail() {
 
   async function fetchAffiliations() {
     setAffiliationsLoading(true);
+    setAffiliationsError(false);
     const { data, error } = await supabase
       .from('contact_affiliations')
       .select('*, clients(name), vendors(name)')
       .eq('contact_id', id);
 
     if (error) {
-      console.error('Error fetching affiliations:', error);
+      setAffiliationsError(true);
+      setAffiliationsLoading(false);
+      return;
     }
 
     // Current (no end date) first, newest start_date first within each group.
@@ -158,10 +179,10 @@ export default function ContactDetail() {
   async function fetchOrgs() {
     const [clientsRes, vendorsRes] = await Promise.all([
       supabase.from('clients').select('id, name').eq('is_active', true).order('name'),
-      supabase.from('vendors').select('id, name').eq('is_active', true).order('name'),
+      vendorWritable ? supabase.from('vendors').select('id, name').eq('is_active', true).order('name') : null,
     ]);
     setClients(clientsRes.data || []);
-    setVendors(vendorsRes.data || []);
+    setVendors(vendorsRes?.data || []);
   }
 
   async function handleSave() {
@@ -191,7 +212,8 @@ export default function ContactDetail() {
         toast({ title: 'Error', description: error.message, variant: 'destructive' });
       } else {
         toast({ title: 'Success', description: 'Contact created' });
-        navigate(`/contacts/${data.id}`);
+        await refreshContacts();
+        navigate(`/contacts/${data.id}`, { replace: true, state: { from: back } });
       }
     } else {
       const { error } = await supabase.from('contacts').update(payload).eq('id', id);
@@ -200,6 +222,7 @@ export default function ContactDetail() {
         toast({ title: 'Error', description: error.message, variant: 'destructive' });
       } else {
         toast({ title: 'Success', description: 'Contact saved' });
+        await refreshContacts();
       }
     }
     setSaving(false);
@@ -221,23 +244,12 @@ export default function ContactDetail() {
       return;
     }
 
-    if (affEndDate && affStartDate && affEndDate < affStartDate) {
+    if (affEndDate && affEndDate < (affStartDate || todayLocal())) {
       toast({ title: 'Error', description: 'End date cannot be before start date', variant: 'destructive' });
       return;
     }
 
     setAddingAffiliation(true);
-
-    const orgColumn = orgType === 'client' ? 'client_id' : 'vendor_id';
-
-    if (affIsPrimary) {
-      // Clear primary on this organisation's other current affiliations first.
-      await supabase
-        .from('contact_affiliations')
-        .update({ is_primary: false })
-        .eq(orgColumn, orgId)
-        .is('end_date', null);
-    }
 
     const { error } = await supabase.from('contact_affiliations').insert({
       contact_id: id,
@@ -247,14 +259,14 @@ export default function ContactDetail() {
       start_date: affStartDate || todayLocal(),
       end_date: affEndDate || null,
       is_primary: affIsPrimary,
-    });
+    }).select().single();
 
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       toast({ title: 'Success', description: 'Affiliation added' });
       setDialogOpen(false);
-      fetchAffiliations();
+      await Promise.all([fetchAffiliations(), refreshContacts()]);
     }
     setAddingAffiliation(false);
   }
@@ -279,6 +291,13 @@ export default function ContactDetail() {
       toast({ title: 'Error', description: 'End date cannot be before start date', variant: 'destructive' });
       return;
     }
+    if (!editEndDate && editingAffiliation.end_date && affiliations.some(affiliation =>
+      affiliation.id !== editingAffiliation.id && !affiliation.end_date &&
+      affiliation.client_id === editingAffiliation.client_id && affiliation.vendor_id === editingAffiliation.vendor_id,
+    )) {
+      toast({ title: 'This organisation already has a current affiliation', variant: 'destructive' });
+      return;
+    }
 
     setSavingEdit(true);
 
@@ -288,6 +307,7 @@ export default function ContactDetail() {
         title: editTitle || null,
         start_date: editStartDate,
         end_date: editEndDate || null,
+        ...(!editEndDate && editingAffiliation.end_date ? { is_primary: false } : {}),
       })
       .eq('id', editingAffiliation.id);
 
@@ -297,7 +317,7 @@ export default function ContactDetail() {
     } else {
       toast({ title: 'Success', description: 'Affiliation updated' });
       setEditDialogOpen(false);
-      fetchAffiliations();
+      await Promise.all([fetchAffiliations(), refreshContacts()]);
     }
   }
 
@@ -309,89 +329,76 @@ export default function ContactDetail() {
       confirmLabel: 'End Affiliation',
     }))) return;
 
+    setUpdatingAffiliation(true);
+    const today = todayLocal();
     const { error } = await supabase
       .from('contact_affiliations')
-      .update({ end_date: todayLocal() })
+      .update({ end_date: affiliation.start_date > today ? affiliation.start_date : today })
       .eq('id', affiliation.id);
 
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       toast({ title: 'Success', description: 'Affiliation ended' });
-      fetchAffiliations();
+      await Promise.all([fetchAffiliations(), refreshContacts()]);
     }
+    setUpdatingAffiliation(false);
   }
 
   async function handleSetPrimary(affiliation: AffiliationWithOrg) {
-    const orgColumn = affiliation.client_id ? 'client_id' : 'vendor_id';
     const orgId = affiliation.client_id ?? affiliation.vendor_id;
     if (!orgId) return;
 
-    await supabase
-      .from('contact_affiliations')
-      .update({ is_primary: false })
-      .eq(orgColumn, orgId)
-      .is('end_date', null);
-
-    const { error } = await supabase
-      .from('contact_affiliations')
-      .update({ is_primary: true })
-      .eq('id', affiliation.id);
-
-    if (error) {
-      toast({ title: 'Error', description: error.message, variant: 'destructive' });
-    } else {
+    setUpdatingAffiliation(true);
+    try {
+      await setPrimaryAffiliation(affiliation.client_id ? 'client' : 'vendor', orgId, affiliation.id);
       toast({ title: 'Success', description: 'Primary contact updated' });
-      fetchAffiliations();
+    } catch (error) {
+      toast({ title: 'Error', description: error.message, variant: 'destructive' });
     }
+    await Promise.all([fetchAffiliations(), refreshContacts()]);
+    setUpdatingAffiliation(false);
   }
 
-  if (loading) return <div className="p-8">Loading...</div>;
+  if (loading) return <LoadingState />;
+  if (loadError) return <ErrorState message="Could not open contact" retry={fetchContact} />;
+  if (isNew && !writable) return <p className="text-muted-foreground">You do not have permission to create contacts.</p>;
 
-  const orgOptions = orgType === 'client' ? clients : vendors;
+  const currentOrgIds = new Set(affiliations.filter(a => !a.end_date).map(a => a.client_id ?? a.vendor_id));
+  const orgOptions = (orgType === 'client' ? clients : vendors).filter(org => affEndDate || !currentOrgIds.has(org.id));
   const selectedOrg = orgOptions.find((o) => o.id === orgId);
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center gap-4">
-        <Button variant="ghost" size="icon" asChild>
-          <Link to="/contacts">
-            <ArrowLeft className="h-4 w-4" />
-          </Link>
-        </Button>
-        <div className="flex-1">
-          <h1 className="text-3xl font-bold">{isNew ? 'New Contact' : contact.name}</h1>
-          {!isNew && (
-            <div className="flex items-center gap-2 mt-1">
-              <Badge variant={contact.is_active ? 'default' : 'secondary'}>
-                {contact.is_active ? 'Active' : 'Inactive'}
-              </Badge>
-            </div>
-          )}
-        </div>
-        <Button onClick={handleSave} disabled={saving}>
+    <div className="space-y-5">
+      <Link to={back} className="quiet-link inline-flex items-center gap-1 text-xs">
+        <ArrowLeft className="size-4" />Contacts
+      </Link>
+      <PageHeader title={isNew ? 'New contact' : contact.name}
+        description={!isNew && <StatusBadge value={contact.is_active ? 'active' : 'inactive'} />}>
+        {writable && <Button type="submit" form="contact-details" disabled={saving}>
           <Save className="h-4 w-4 mr-2" />
           {saving ? 'Saving...' : 'Save'}
-        </Button>
-      </div>
+        </Button>}
+      </PageHeader>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Details</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
+      <form id="contact-details" className="panel space-y-4 p-5" onSubmit={e => { e.preventDefault(); if (writable && !saving) handleSave(); }}>
+        <h2 className="section-title">Details</h2>
+        <fieldset className="space-y-4" disabled={!writable || saving}>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="space-y-2">
-              <Label>Name *</Label>
+              <Label htmlFor="contact-name">Name *</Label>
               <Input
+                id="contact-name"
+                required
                 value={contact.name}
                 onChange={(e) => setContact({ ...contact, name: e.target.value })}
                 placeholder="Full name"
               />
             </div>
             <div className="space-y-2">
-              <Label>Email</Label>
+              <Label htmlFor="contact-email">Email</Label>
               <Input
+                id="contact-email"
                 type="email"
                 value={contact.email}
                 onChange={(e) => setContact({ ...contact, email: e.target.value })}
@@ -399,45 +406,51 @@ export default function ContactDetail() {
               />
             </div>
             <div className="space-y-2">
-              <Label>Phone</Label>
+              <Label htmlFor="contact-phone">Phone</Label>
               <Input
+                id="contact-phone"
+                type="tel"
                 value={contact.phone}
                 onChange={(e) => setContact({ ...contact, phone: e.target.value })}
                 placeholder="Phone number"
               />
             </div>
             <div className="flex items-center justify-between">
-              <Label>Active</Label>
+              <Label htmlFor="contact-active">Active</Label>
               <Switch
+                id="contact-active"
                 checked={contact.is_active}
                 onCheckedChange={(checked) => setContact({ ...contact, is_active: checked })}
               />
             </div>
           </div>
           <div className="space-y-2">
-            <Label>Notes</Label>
+            <Label htmlFor="contact-notes">Notes</Label>
             <Textarea
+              id="contact-notes"
               value={contact.notes}
               onChange={(e) => setContact({ ...contact, notes: e.target.value })}
               placeholder="Additional notes about this contact..."
               rows={4}
             />
           </div>
-        </CardContent>
-      </Card>
+        </fieldset>
+      </form>
 
       {!isNew && (
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle>Affiliations</CardTitle>
-            <Button size="sm" onClick={openAddAffiliationDialog}>
+            {writable && <Button size="sm" disabled={affiliationsLoading || updatingAffiliation} onClick={openAddAffiliationDialog}>
               <Plus className="h-4 w-4 mr-2" />
               Add Affiliation
-            </Button>
+            </Button>}
           </CardHeader>
           <CardContent>
             {affiliationsLoading ? (
               <p className="text-muted-foreground text-center py-4">Loading...</p>
+            ) : affiliationsError ? (
+              <ErrorState message="Could not load affiliations" retry={fetchAffiliations} />
             ) : affiliations.length === 0 ? (
               <p className="text-muted-foreground text-center py-4">No affiliations yet</p>
             ) : (
@@ -453,17 +466,19 @@ export default function ContactDetail() {
                 <TableBody>
                   {affiliations.map((affiliation) => {
                     const isCurrent = affiliation.end_date == null;
+                    const orgResource = affiliation.client_id ? 'clients' : 'vendors';
+                    const canEditAffiliation = writable && canWrite(orgResource);
                     const org = affiliation.client_id
-                      ? { name: affiliation.clients?.name || 'Unknown client', href: `/clients/${affiliation.client_id}` }
-                      : { name: affiliation.vendors?.name || 'Unknown vendor', href: `/vendors/${affiliation.vendor_id}` };
+                       ? { name: affiliation.clients?.name || 'Unknown client', href: `/clients/${affiliation.client_id}?tab=contacts` }
+                       : { name: affiliation.vendors?.name || 'Unknown vendor', href: `/vendors/${affiliation.vendor_id}?tab=contacts` };
 
                     return (
                       <TableRow key={affiliation.id} className={cn(!isCurrent && 'text-muted-foreground')}>
                         <TableCell>
                           <div className="flex items-center gap-2">
-                            <Link to={org.href} className="font-medium hover:underline">
+                            {canRead(orgResource) ? <Link to={org.href} className="quiet-link font-medium">
                               {org.name}
-                            </Link>
+                            </Link> : <span>{org.name}</span>}
                             {!!affiliation.is_primary && (
                               <Badge variant="secondary">Primary</Badge>
                             )}
@@ -474,23 +489,23 @@ export default function ContactDetail() {
                           {formatDisplayDate(affiliation.start_date)} → {isCurrent ? 'Current' : formatDisplayDate(affiliation.end_date)}
                         </TableCell>
                         <TableCell className="text-right">
-                          <div className="flex justify-end gap-2">
-                            <Button variant="ghost" size="sm" onClick={() => openEditAffiliationDialog(affiliation)}>
+                            {canEditAffiliation && <div className="flex justify-end gap-2">
+                             <Button variant="ghost" size="sm" disabled={updatingAffiliation} onClick={() => openEditAffiliationDialog(affiliation)}>
                               Edit
                             </Button>
                             {isCurrent && (
                               <>
                                 {!affiliation.is_primary && (
-                                  <Button variant="ghost" size="sm" onClick={() => handleSetPrimary(affiliation)}>
+                                   <Button variant="ghost" size="sm" disabled={updatingAffiliation} onClick={() => handleSetPrimary(affiliation)}>
                                     Set Primary
                                   </Button>
                                 )}
-                                <Button variant="ghost" size="sm" onClick={() => handleEndAffiliation(affiliation)}>
+                                 <Button variant="ghost" size="sm" disabled={updatingAffiliation} onClick={() => handleEndAffiliation(affiliation)}>
                                   End Affiliation
                                 </Button>
                               </>
                             )}
-                          </div>
+                           </div>}
                         </TableCell>
                       </TableRow>
                     );
@@ -522,7 +537,7 @@ export default function ContactDetail() {
                 className="justify-start"
               >
                 <ToggleGroupItem value="client" className="px-4">Client</ToggleGroupItem>
-                <ToggleGroupItem value="vendor" className="px-4">Vendor</ToggleGroupItem>
+                {vendorWritable && <ToggleGroupItem value="vendor" className="px-4">Vendor</ToggleGroupItem>}
               </ToggleGroup>
             </div>
 
@@ -607,7 +622,7 @@ export default function ContactDetail() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)}>Cancel</Button>
-            <Button onClick={handleAddAffiliation} disabled={addingAffiliation}>
+             <Button onClick={handleAddAffiliation} disabled={addingAffiliation || !selectedOrg}>
               {addingAffiliation ? 'Adding...' : 'Add Affiliation'}
             </Button>
           </DialogFooter>

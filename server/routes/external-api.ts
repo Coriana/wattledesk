@@ -6,6 +6,7 @@ import { getUserPermission } from '../middleware/auth.js';
 import { logActivity, getEntityName, loggedTables } from '../utils/activityLogger.js';
 import { areValidColumns } from '../db/columns.js';
 import { allocateInvoiceNumber, allocateJobNumber } from '../utils/numbering.js';
+import { workEntryLocked } from '../utils/workEntries.js';
 
 const router = Router();
 
@@ -31,6 +32,10 @@ const RESOURCE_MAP: Record<string, { table: string; resource: string }> = {
   'bill-import-sessions': { table: 'bill_import_sessions', resource: 'purchases' },
 };
 
+const reconciliationFields = new Set([
+  'is_reconciled', 'matched_payment_id', 'matched_purchase_id', 'balance_effect', 'reconciled_at', 'reconciled_by',
+]);
+
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -39,7 +44,7 @@ function parseScopes(raw: string | null): string[] {
   if (!raw) return ['*'];
   try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [String(parsed)];
+    return Array.isArray(parsed) ? parsed.filter(scope => typeof scope === 'string') : [String(parsed)];
   } catch {
     return raw.split(',').map(scope => scope.trim()).filter(Boolean);
   }
@@ -54,8 +59,8 @@ async function validateApiKey(req: Request) {
   const rawKey = authHeader.replace('Bearer ', '').trim();
   const hash = sha256(rawKey);
 
-  const keyRow = queryOne<any>(
-    'SELECT id, user_id, key_hash, scopes, is_active, expires_at FROM api_keys WHERE key_hash = ? LIMIT 1',
+  const keyRow = queryOne<{ id: string; user_id: string; scopes: string | null; is_active: number; expires_at: string | null }>(
+    'SELECT id, user_id, scopes, is_active, expires_at FROM api_keys WHERE key_hash = ? LIMIT 1',
     [hash]
   ).data;
 
@@ -80,7 +85,7 @@ async function logRequest(data: {
   method: string;
   status_code: number;
   response_summary?: string;
-  request_body?: any;
+  request_body?: unknown;
   duration_ms?: number;
   ip_address?: string;
   user_agent?: string;
@@ -112,7 +117,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
   const resourceParam = Array.isArray(req.params.resource) ? req.params.resource[0] : req.params.resource;
   const idParam = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
 
-  if (!resourceParam || !RESOURCE_MAP[resourceParam]) {
+  if (!resourceParam || !Object.hasOwn(RESOURCE_MAP, resourceParam)) {
     res.status(400).json({ error: 'Invalid resource', available_resources: Object.keys(RESOURCE_MAP) });
     return;
   }
@@ -126,7 +131,8 @@ const handleExternalRequest = async (req: Request, res: Response) => {
   const { apiKeyId, userId, scopes } = auth;
   const { table, resource: permResource } = RESOURCE_MAP[resourceParam];
 
-  if (!scopes.includes('*') && !scopes.includes(permResource)) {
+  const legacyInventoryScope = table === 'items' && scopes.includes('items');
+  if (!scopes.includes('*') && !scopes.includes(permResource) && !legacyInventoryScope) {
     res.status(403).json({ error: 'API key does not have access to this resource' });
     return;
   }
@@ -146,17 +152,50 @@ const handleExternalRequest = async (req: Request, res: Response) => {
   }
 
   try {
-    let result: any = null;
+    const payload = req.body ?? {};
+    if (req.method !== 'GET') {
+      if (table === 'profiles' || table === 'payments') {
+        return void res.status(403).json({ error: 'Use team or billing controls to update this resource.' });
+      }
+      if (typeof payload !== 'object' || Array.isArray(payload)) {
+        return void res.status(400).json({ error: 'Expected a record object.' });
+      }
+      const columns = Object.keys(payload);
+      if (columns.length && !areValidColumns(table, columns)) {
+        return void res.status(400).json({ error: 'Invalid column name' });
+      }
+      if (workEntryLocked(table, req.method, idParam, payload)) {
+        return void res.status(409).json({ error: 'Edit an individual entry that is not linked to an invoice or purchase.' });
+      }
+      if (table === 'invoices') {
+        const changesStatus = Object.hasOwn(payload, 'status') && payload.status !== 'draft';
+        const changesPaidAmount = Object.hasOwn(payload, 'amount_paid') && ![0, '0'].includes(payload.amount_paid);
+        const existingInvoiceLocked = req.method !== 'POST' && idParam && queryOne(
+          `SELECT 1 FROM invoices WHERE id = ? AND (status IS NOT 'draft' OR coalesce(amount_paid, 0) <> 0
+           OR EXISTS (SELECT 1 FROM payments WHERE invoice_id = invoices.id))`,
+          [idParam],
+        ).data;
+        if (changesStatus || changesPaidAmount || existingInvoiceLocked) {
+          return void res.status(409).json({ error: 'Only unpaid draft invoices can be modified here.' });
+        }
+      }
+      if (table === 'bank_transactions'
+        && (req.method !== 'POST' || columns.some(key => reconciliationFields.has(key)))) {
+        return void res.status(403).json({ error: 'Use statement matching to reconcile bank entries.' });
+      }
+    }
+
+    let result: Record<string, unknown> | Record<string, unknown>[] | null = null;
     let statusCode = 200;
 
     if (req.method === 'GET') {
+      const fields = table === 'profiles' ? 'id, full_name, email, phone, job_title, department, is_active' : '*';
       if (idParam) {
-        result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+        result = queryOne<Record<string, unknown>>(`SELECT ${fields} FROM ${table} WHERE id = ?`, [idParam]).data;
       } else {
-        result = queryAll<any>(`SELECT * FROM ${table} LIMIT 100`).data || [];
+        result = queryAll<Record<string, unknown>>(`SELECT ${fields} FROM ${table} LIMIT 100`).data || [];
       }
     } else if (req.method === 'POST') {
-      const payload = req.body || {};
       if (!payload.id) payload.id = uuidv4();
       
       // Auto-generate required fields for specific tables. Numbers come from
@@ -171,10 +210,6 @@ const handleExternalRequest = async (req: Request, res: Response) => {
       }
       
       const columns = Object.keys(payload);
-      if (!areValidColumns(table, columns)) {
-        res.status(400).json({ error: 'Invalid column name' });
-        return;
-      }
       const placeholders = columns.map(() => '?').join(', ');
       const values = Object.values(payload);
       const execResult = execute(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`, values);
@@ -184,7 +219,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       
-      result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [payload.id]).data;
+      result = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [payload.id]).data;
       statusCode = 201;
       
       // Log activity for API create
@@ -207,17 +242,16 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       // Fetch old record before update for activity logging
-      const oldRecord = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      const oldRecord = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       if (!oldRecord) {
         res.status(404).json({ error: 'Record not found' });
         return;
       }
       
-      const payload = req.body || {};
       const columns = Object.keys(payload);
-      if (!areValidColumns(table, columns)) {
-        res.status(400).json({ error: 'Invalid column name' });
+      if (!columns.length) {
+        res.status(400).json({ error: 'No fields specified for update' });
         return;
       }
       const sets = columns.map(key => `${key} = ?`).join(', ');
@@ -229,7 +263,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       
-      result = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      result = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       // Log activity for API update
       if (result && loggedTables.has(table)) {
@@ -251,7 +285,7 @@ const handleExternalRequest = async (req: Request, res: Response) => {
         return;
       }
       // Fetch record before delete for activity logging
-      const oldRecord = queryOne<any>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
+      const oldRecord = queryOne<Record<string, unknown>>(`SELECT * FROM ${table} WHERE id = ?`, [idParam]).data;
       
       if (!oldRecord) {
         res.status(404).json({ error: 'Record not found' });
@@ -305,16 +339,17 @@ const handleExternalRequest = async (req: Request, res: Response) => {
     }
 
     res.status(statusCode).json({ data: result });
-  } catch (error: any) {
+  } catch (error) {
+    const message = (error as Error).message;
     await logRequest({
       api_key_id: apiKeyId,
       endpoint: `/${resourceParam}${idParam ? `/${idParam}` : ''}`,
       method: req.method,
       status_code: 500,
-      response_summary: `Error: ${error.message}`,
+      response_summary: `Error: ${message}`,
       duration_ms: Date.now() - startTime,
     });
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: message });
   }
 };
 

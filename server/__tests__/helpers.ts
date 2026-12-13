@@ -20,10 +20,10 @@ export const SEEDED_ADMIN_PASSWORD = 'admin123';
  * own `beforeAll`) with its own random temp dir to avoid cross-file state
  * leakage.
  */
-export async function createTestApp(): Promise<Express> {
+export async function createTestApp({ setupOwner = true } = {}): Promise<Express> {
   const tempDir = path.join(
     os.tmpdir(),
-    `cff-test-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+    `wattledesk-test-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
   );
   fs.mkdirSync(tempDir, { recursive: true });
 
@@ -33,6 +33,8 @@ export async function createTestApp(): Promise<Express> {
   process.env.UPLOAD_DIR = path.join(tempDir, 'uploads');
 
   const { default: app } = await import('../index.js');
+  // Fresh databases seed the initial owner without a password.
+  if (setupOwner) await login(app);
   return app;
 }
 

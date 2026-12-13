@@ -4,9 +4,8 @@ process.env.JWT_SECRET = 'test-secret-key';
 import os from 'os';
 import path from 'path';
 import fs from 'fs';
-import crypto from 'crypto';
 import Database from 'better-sqlite3';
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { createTestApp } from './helpers.js';
 import type { backupDatabase as BackupDatabaseFn } from '../utils/backup.js';
 
@@ -18,17 +17,20 @@ beforeAll(async () => {
   // app so initializeDatabase() runs (and seeds) against a fresh temp DB.
   // server/db/database.ts freezes its DB_PATH constant at module-evaluation
   // time, so ../utils/backup.js (which imports getDatabase from it) must ALSO
-  // be imported dynamically, after createTestApp() and after BACKUP_DIR is set
-  // - a static top-level import here would bind to the wrong database/dir.
+  // be imported dynamically, after createTestApp().
   await createTestApp();
-
-  backupDir = path.join(
-    os.tmpdir(),
-    `cff-backup-test-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
-  );
-  process.env.BACKUP_DIR = backupDir;
-
   ({ backupDatabase } = await import('../utils/backup.js'));
+});
+
+beforeEach(() => {
+  // A previous test's backup may have a different timestamp from this one.
+  backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wattledesk-backup-'));
+  process.env.BACKUP_DIR = backupDir;
+});
+
+afterEach(() => {
+  delete process.env.BACKUP_DIR;
+  fs.rmSync(backupDir, { recursive: true, force: true });
 });
 
 describe('backupDatabase()', () => {

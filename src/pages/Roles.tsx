@@ -113,17 +113,20 @@ export default function Roles() {
   async function handlePermissionChange(roleId: string, resourceId: string, permission: PermissionLevel) {
     const existing = permissions.find(p => p.role_id === roleId && p.resource_id === resourceId);
     
-    if (existing) {
+    const {error} = existing ?
       await supabase
         .from('role_permissions')
         .update({ permission })
         .eq('role_id', roleId)
-        .eq('resource_id', resourceId);
-    } else {
+        .eq('resource_id', resourceId) :
       await supabase
         .from('role_permissions')
         .insert({ role_id: roleId, resource_id: resourceId, permission });
+    if (error) {
+      toast({title:'Could not update permission',description:error.message,variant:'destructive'});
+      return;
     }
+    toast({title:'Permissions saved'});
     
     setPermissions(prev => {
       const updated = prev.filter(p => !(p.role_id === roleId && p.resource_id === resourceId));
@@ -209,15 +212,18 @@ export default function Roles() {
         <CardContent>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {roles.map(role => (
-              <button
+              <div
                 key={role.id}
-                onClick={() => setSelectedRole(selectedRole?.id === role.id ? null : role)}
-                className={`p-4 rounded-lg border text-left transition-colors ${
+                className={`relative rounded-lg border p-4 text-left transition-colors ${
                   selectedRole?.id === role.id 
                     ? 'border-primary bg-primary/5' 
                     : 'border-border hover:border-primary/50'
                 }`}
               >
+                <button type="button" className="absolute inset-0 rounded-lg"
+                  aria-label={`Edit permissions: ${role.name}`}
+                  aria-pressed={selectedRole?.id===role.id}
+                  onClick={()=>setSelectedRole(selectedRole?.id===role.id ? null : role)} />
                 <div className="flex items-center justify-between mb-2">
                   <div className="flex items-center gap-2">
                     {role.is_system ? (
@@ -227,7 +233,7 @@ export default function Roles() {
                     )}
                     <span className="font-medium capitalize">{role.name}</span>
                   </div>
-                  {role.is_system && <Badge variant="secondary">System</Badge>}
+                  {!!role.is_system && <Badge variant="secondary">System</Badge>}
                 </div>
                 <p className="text-sm text-muted-foreground line-clamp-2">
                   {role.description || 'No description'}
@@ -236,13 +242,14 @@ export default function Roles() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="mt-2 text-destructive hover:text-destructive"
-                    onClick={(e) => { e.stopPropagation(); handleDeleteRole(role); }}
+                    className="relative mt-2 text-destructive hover:text-destructive"
+                    aria-label={`Delete role: ${role.name}`}
+                    onClick={() => handleDeleteRole(role)}
                   >
                     <Trash2 className="h-3 w-3 mr-1" />Delete
                   </Button>
                 )}
-              </button>
+              </div>
             ))}
           </div>
         </CardContent>
@@ -281,7 +288,9 @@ export default function Roles() {
                             <TableCell className="font-medium">{resource.display_name}</TableCell>
                             <TableCell>
                               <RadioGroup
+                                aria-label={resource.display_name}
                                 value={getPermission(selectedRole.id, resource.id)}
+                                disabled={selectedRole.id==='role-owner'}
                                 onValueChange={(value) => handlePermissionChange(selectedRole.id, resource.id, value as PermissionLevel)}
                                 className="flex gap-4"
                               >

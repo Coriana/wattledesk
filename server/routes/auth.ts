@@ -2,12 +2,12 @@ import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { createHash, randomBytes } from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { queryOne, execute } from '../db/database.js';
-import { generateToken, authMiddleware, AuthRequest, requirePermission, getUserPermission } from '../middleware/auth.js';
+import { z } from 'zod';
+import { getDatabase, queryOne } from '../db/database.js';
+import { generateToken, authMiddleware, requirePermission, setFileSession, type AuthRequest, type AuthUser } from '../middleware/auth.js';
+import { sendEmail, sendInviteEmail } from '../utils/email.js';
 
 const router = Router();
-
-const INVITE_TOKEN_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 
 interface Profile {
   id: string;
@@ -17,23 +17,55 @@ interface Profile {
   is_active: number;
 }
 
-interface ProfileWithInvite extends Profile {
-  invite_token: string | null;
-  invite_expires_at: string | null;
+const INITIAL_OWNER_ID = '00000000-0000-0000-0000-000000000001';
+const INVITE_TOKEN_TTL_MS = 72 * 60 * 60 * 1000;
+const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
+const emailAddress = z.string().trim().email().toLowerCase();
+const recoveryEmail = z.string().trim().toLowerCase().pipe(z.union([emailAddress, z.literal('admin@localhost')]));
+const fullName = z.string().trim().optional();
+const linkToken = z.string().regex(/^[a-f0-9]{64}$/);
+const passwordForNewMember = z.string().min(8);
+
+function isOwner(id: string) {
+  return !!queryOne('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = ?', [id, 'role-owner']).data;
 }
+
+function digest(token: string) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function sendSession(res: Response, { id, email, full_name }: AuthUser) {
+  const user = { id, email, full_name };
+  const token = generateToken(user);
+  setFileSession(res, token);
+  res.json({ token, user });
+}
+
+router.post('/first-run', (_req, res) => {
+  const owner = queryOne<{ email: string }>(
+    'SELECT email FROM profiles WHERE id = ? AND password_hash IS NULL AND is_active = 1',
+    [INITIAL_OWNER_ID],
+  );
+  if (owner.error) {
+    res.status(500).json({ error: 'Database error' });
+    return;
+  }
+  const firstRun = !!owner.data && isOwner(INITIAL_OWNER_ID);
+  res.json({ firstRun, ...(firstRun ? { email: owner.data!.email } : {}) });
+});
 
 // Login
 router.post('/login', async (req: Request, res: Response) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body ?? {};
 
-  if (!email || !password) {
+  if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
     res.status(400).json({ error: 'Email and password are required' });
     return;
   }
 
   const result = queryOne<Profile>(
     'SELECT id, email, password_hash, full_name, is_active FROM profiles WHERE email = ?',
-    [email.toLowerCase()]
+    [email.trim().toLowerCase()]
   );
 
   if (result.error) {
@@ -53,62 +85,61 @@ router.post('/login', async (req: Request, res: Response) => {
     return;
   }
 
-  // Accounts without a password hash have not been activated yet (invite pending).
-  // Do NOT auto-set a password here - that would let anyone who knows the email
-  // claim the account. They must go through /auth/accept-invite instead.
-  if (!user.password_hash) {
-    res.status(401).json({ error: 'Account not activated. Use your invitation link to set a password.' });
-    return;
-  }
-
-  const valid = await bcrypt.compare(password, user.password_hash);
-  if (!valid) {
+  if (user.password_hash === null) {
+    if (user.id !== INITIAL_OWNER_ID || !isOwner(user.id)) {
+      res.status(401).json({ error: 'Account not activated. Use your invitation link to set a password.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Choose an owner password of at least 8 characters.' });
+      return;
+    }
+    const hash = await bcrypt.hash(password, 10);
+    const claimed = getDatabase().prepare(`
+      UPDATE profiles SET password_hash = ?, updated_at = datetime('now')
+      WHERE id = ? AND password_hash IS NULL AND is_active = 1
+        AND EXISTS (SELECT 1 FROM user_roles WHERE user_id = profiles.id AND role_id = 'role-owner')
+    `).run(hash, user.id);
+    if (!claimed.changes) {
+      res.status(409).json({ error: 'The owner account is already set up. Sign in to continue.' });
+      return;
+    }
+  } else if (!(await bcrypt.compare(password, user.password_hash))) {
     res.status(401).json({ error: 'Invalid credentials' });
     return;
   }
 
-  const token = generateToken({
-    id: user.id,
-    email: user.email,
-    full_name: user.full_name
-  });
-
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      email: user.email,
-      full_name: user.full_name
-    }
-  });
+  sendSession(res, user);
 });
 
 // Get current session
 router.get('/session', authMiddleware, (req: AuthRequest, res: Response) => {
+  setFileSession(res, req.headers.authorization.substring(7));
   res.json({ user: req.user });
 });
 
-// Logout (client-side, just acknowledge)
-router.post('/logout', (req: Request, res: Response) => {
+// The UI also removes the API bearer token on sign-out.
+router.post('/logout', (_req, res) => {
+  setFileSession(res);
   res.json({ success: true });
 });
 
 // Change password
 router.post('/change-password', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const { currentPassword, newPassword } = req.body;
+  const { currentPassword, newPassword } = req.body ?? {};
 
-  if (!currentPassword || !newPassword) {
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || !currentPassword || !newPassword) {
     res.status(400).json({ error: 'Current and new passwords are required' });
     return;
   }
 
-  if (newPassword.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (newPassword.length < 8) {
+    res.status(400).json({ error: 'Password must be at least 8 characters' });
     return;
   }
 
-  const result = queryOne<Profile>(
-    'SELECT id, password_hash FROM profiles WHERE id = ?',
+  const result = queryOne<{ password_hash: string | null; email: string }>(
+    'SELECT password_hash, email FROM profiles WHERE id = ?',
     [req.user!.id]
   );
 
@@ -117,192 +148,304 @@ router.post('/change-password', authMiddleware, async (req: AuthRequest, res: Re
     return;
   }
 
-  if (result.data.password_hash) {
-    const valid = await bcrypt.compare(currentPassword, result.data.password_hash);
-    if (!valid) {
-      res.status(401).json({ error: 'Current password is incorrect' });
-      return;
-    }
+  const { password_hash, email } = result.data;
+  if (!password_hash || !(await bcrypt.compare(currentPassword, password_hash))) {
+    res.status(400).json({ error: 'Current password is incorrect' });
+    return;
   }
 
   const hash = await bcrypt.hash(newPassword, 10);
-  execute(`UPDATE profiles SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`, [hash, req.user!.id]);
+  const db = getDatabase();
+  const changed = db.transaction(() => {
+    const { changes } = db.prepare(`
+      UPDATE profiles SET password_hash = ?, updated_at = datetime('now')
+      WHERE id = ? AND password_hash = ? AND is_active = 1
+    `).run(hash, req.user!.id, password_hash);
+    if (changes) db.prepare("DELETE FROM account_links WHERE email = ? AND purpose = 'reset'").run(email);
+    return changes !== 0;
+  })();
+  if (!changed) {
+    res.status(409).json({ error: 'The account changed. Please try again.' });
+    return;
+  }
 
   res.json({ success: true });
 });
 
-// Create user (requires team:write permission)
-router.post('/users', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireWrite = requirePermission('team', 'write');
-  await requireWrite(req, res, async () => {
-    const { email, full_name, password, role_id } = req.body;
+function accountUrl(path: 'signup' | 'reset-password', token: string) {
+  const base = process.env.APP_URL?.replace(/\/+$/, '') || 'http://localhost:8080';
+  return `${base}/${path}?token=${token}`;
+}
 
-    if (!email) {
-      res.status(400).json({ error: 'Email is required' });
-      return;
+const memberSchema = z.object({
+  email: emailAddress,
+  full_name: fullName,
+  role_id: z.string().min(1).optional(),
+});
+
+function createMember(input: z.infer<typeof memberSchema>, actorId: string, hash: string | null, reissue = false) {
+  const { email, full_name, role_id } = input;
+  const db = getDatabase();
+  const user = { id: uuidv4(), email, full_name: full_name || null };
+  const token = hash ? null : randomBytes(32).toString('hex');
+  const expires = token ? new Date(Date.now() + INVITE_TOKEN_TTL_MS).toISOString() : null;
+
+  return db.transaction(() => {
+    if (role_id === 'role-owner' && !isOwner(actorId)) {
+      return { status: 403, error: 'Only an owner can assign the owner role.' } as const;
     }
-
-    // Check if email already exists
-    const existing = queryOne('SELECT id FROM profiles WHERE email = ?', [email.toLowerCase()]);
-    if (existing.data) {
-      res.status(400).json({ error: 'Email already exists' });
-      return;
+    if (role_id && !db.prepare('SELECT 1 FROM roles WHERE id = ?').get(role_id)) {
+      return { status: 400, error: 'Choose a valid role.' } as const;
     }
-
-    const id = uuidv4();
-    const hash = password ? await bcrypt.hash(password, 10) : null;
-
-    // If no password was provided, generate an invite token so the user can
-    // activate their account via /auth/accept-invite instead of relying on
-    // a passwordless first login.
-    let inviteToken: string | null = null;
-    let inviteExpiresAt: string | null = null;
-    if (!hash) {
-      inviteToken = randomBytes(32).toString('hex');
-      inviteExpiresAt = new Date(Date.now() + INVITE_TOKEN_TTL_MS).toISOString();
+    const existing = db.prepare(`
+      SELECT id, email, full_name FROM profiles WHERE email = ?
+    `).get(email) as AuthUser | undefined;
+    if (existing) {
+      if (reissue && token && existing.id !== INITIAL_OWNER_ID) {
+        if (isOwner(existing.id) && !isOwner(actorId)) {
+          return { status: 403, error: 'Only an owner can reissue an owner invitation.' } as const;
+        }
+        // Keep the existing role; reissuing a lost or expired link should not change access.
+        const updated = db.prepare(`
+          UPDATE profiles SET invite_token = ?, invite_expires_at = ?
+          WHERE id = ? AND is_active = 1 AND password_hash IS NULL
+        `).run(`sha256:${digest(token)}`, expires, existing.id);
+        if (updated.changes) return { user: existing, token };
+      }
+      return { status: 409, error: 'That person is already on the team.' } as const;
     }
-
-    execute(
-      `INSERT INTO profiles (id, email, password_hash, full_name, is_active, invite_token, invite_expires_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?)`,
-      [id, email.toLowerCase(), hash, full_name || null, inviteToken, inviteExpiresAt]
-    );
-
-    // Assign role if provided
+    db.prepare(`
+      INSERT INTO profiles (id, email, password_hash, full_name, is_active, invite_token, invite_expires_at)
+      VALUES (?, ?, ?, ?, 1, ?, ?)
+    `).run(user.id, email, hash, user.full_name, token ? `sha256:${digest(token)}` : null, expires);
     if (role_id) {
-      execute(
-        `INSERT INTO user_roles (id, user_id, role_id, role) VALUES (?, ?, ?, 'staff')`,
-        [uuidv4(), id, role_id]
-      );
+      db.prepare('INSERT INTO user_roles (id, user_id, role_id) VALUES (?, ?, ?)').run(uuidv4(), user.id, role_id);
     }
+    db.prepare('DELETE FROM account_links WHERE email = ?').run(email);
+    return { user, token };
+  }).immediate();
+}
 
-    res.json({
-      user: {
-        id,
-        email: email.toLowerCase(),
-        full_name: full_name || null
-      },
-      ...(inviteToken ? { invite_token: inviteToken } : {})
-    });
+router.post('/users', authMiddleware, requirePermission('team', 'write'), async (req: AuthRequest, res) => {
+  const input = memberSchema.extend({ password: passwordForNewMember.nullish() }).safeParse(req.body);
+  if (!input.success) {
+    res.status(400).json({ error: 'Enter a valid email and use at least 8 characters if supplying a password.' });
+    return;
+  }
+
+  const hash = input.data.password ? await bcrypt.hash(input.data.password, 10) : null;
+  const member = createMember(input.data, req.user!.id, hash);
+  if ('error' in member) {
+    res.status(member.status).json({ error: member.error });
+    return;
+  }
+  res.json({ user: member.user, ...(member.token ? { invite_token: member.token } : {}) });
+});
+
+router.post('/invite', authMiddleware, requirePermission('team', 'write'), async (req: AuthRequest, res) => {
+  const input = memberSchema.extend({ role_id: z.string().min(1).default('role-staff') }).safeParse(req.body);
+  if (!input.success) {
+    res.status(400).json({ error: 'Enter a valid email and role.' });
+    return;
+  }
+
+  const member = createMember(input.data, req.user!.id, null, true);
+  if ('error' in member) {
+    res.status(member.status).json({ error: member.error });
+    return;
+  }
+  const url = accountUrl('signup', member.token!);
+  const company = queryOne<{ name: string }>('SELECT name FROM company_settings LIMIT 1').data;
+  const inviter = req.user!.full_name || req.user!.email;
+  let emailed = false;
+  if (process.env.SMTP_HOST) {
+    try {
+      emailed = (await sendInviteEmail(member.user.email, inviter, company?.name || 'WattleDesk', url)).success;
+    } catch (error) {
+      console.error('Could not email invitation:', error);
+    }
+  }
+  res.json({
+    success: true,
+    user: member.user,
+    invite_token: member.token,
+    invite_url: process.env.APP_URL ? url : undefined,
+    emailed,
   });
 });
 
-// Accept an invitation: set a password using a valid invite token, then auto-login.
-router.post('/accept-invite', async (req: Request, res: Response) => {
-  const { token, password } = req.body;
-
-  if (!token || !password) {
-    res.status(400).json({ error: 'Token and password are required' });
+router.post('/recover', async (req, res) => {
+  const input = recoveryEmail.safeParse(req.body?.email);
+  if (!input.success) {
+    res.status(400).json({ error: 'Enter a valid email.' });
+    return;
+  }
+  if (!process.env.SMTP_HOST) {
+    res.status(503).json({ error: 'Email is not configured. Contact your workspace owner to restore access.' });
     return;
   }
 
-  if (password.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters' });
-    return;
+  const email = input.data;
+  const db = getDatabase();
+  // Pending invitations, including the uninitialized owner, cannot be activated by recovery.
+  const profile = db.prepare('SELECT 1 FROM profiles WHERE email = ? AND is_active = 1 AND password_hash IS NOT NULL').get(email);
+  if (profile) {
+    const token = randomBytes(32).toString('hex');
+    db.prepare(`
+      INSERT OR REPLACE INTO account_links (digest, email, purpose, expires_at) VALUES (?, ?, 'reset', ?)
+    `).run(digest(token), email, Date.now() + RESET_TOKEN_TTL_MS);
+    const url = accountUrl('reset-password', token);
+    await sendEmail({ to: email, subject: 'Reset your WattleDesk password', text: `Choose a new password within 30 minutes: ${url}` });
   }
+  res.json({ success: true });
+});
 
-  const result = queryOne<ProfileWithInvite>(
-    'SELECT id, email, password_hash, full_name, is_active, invite_token, invite_expires_at FROM profiles WHERE invite_token = ?',
-    [token]
-  );
+function redeemAccountLink(key: string, hash: string, purpose?: 'invite' | 'reset', name?: string) {
+  const db = getDatabase();
+  return db.transaction(() => {
+    const link = db.prepare(`
+      SELECT purpose, role_id, email FROM account_links
+      WHERE digest = ? AND expires_at > ? AND purpose = coalesce(?, purpose)
+    `).get(key, Date.now(), purpose ?? null) as { purpose: 'invite' | 'reset'; role_id: string; email: string } | undefined;
+    if (!link) return;
 
-  if (result.error || !result.data) {
-    res.status(400).json({ error: 'Invalid or expired invitation' });
-    return;
-  }
-
-  const profile = result.data;
-
-  if (!profile.invite_expires_at || new Date(profile.invite_expires_at).getTime() < Date.now()) {
-    res.status(400).json({ error: 'Invalid or expired invitation' });
-    return;
-  }
-
-  const hash = await bcrypt.hash(password, 10);
-  execute(
-    `UPDATE profiles SET password_hash = ?, invite_token = NULL, invite_expires_at = NULL, updated_at = datetime('now') WHERE id = ?`,
-    [hash, profile.id]
-  );
-
-  const authToken = generateToken({
-    id: profile.id,
-    email: profile.email,
-    full_name: profile.full_name
-  });
-
-  res.json({
-    token: authToken,
-    user: {
-      id: profile.id,
-      email: profile.email,
-      full_name: profile.full_name
+    let user: AuthUser;
+    if (link.purpose === 'invite') {
+      // Older redesign invitations create the member only when accepted.
+      if (db.prepare('SELECT 1 FROM profiles WHERE email = ?').get(link.email)) return;
+      user = { id: uuidv4(), email: link.email, full_name: name || null };
+      db.prepare('INSERT INTO profiles (id, email, full_name, password_hash) VALUES (?, ?, ?, ?)')
+        .run(user.id, user.email, user.full_name, hash);
+      db.prepare('INSERT INTO user_roles (id, user_id, role_id) VALUES (?, ?, ?)').run(uuidv4(), user.id, link.role_id);
+    } else {
+      const profile = db.prepare(`
+        UPDATE profiles SET password_hash = ?, updated_at = datetime('now')
+        WHERE email = ? AND is_active = 1 AND password_hash IS NOT NULL
+        RETURNING id, email, full_name
+      `).get(hash, link.email) as AuthUser | undefined;
+      if (!profile) return;
+      user = profile;
     }
-  });
+    db.prepare('DELETE FROM account_links WHERE digest = ?').run(key);
+    return user;
+  }).immediate();
+}
+
+router.post('/accept-invite', async (req, res) => {
+  const input = z.object({ token: linkToken, password: z.string().min(6), full_name: fullName }).safeParse(req.body);
+  if (!input.success) {
+    res.status(400).json({ error: 'Check your invitation link and use at least 6 characters.' });
+    return;
+  }
+
+  const { token, password, full_name } = input.data;
+  const key = digest(token);
+  const db = getDatabase();
+  const hash = await bcrypt.hash(password, 10);
+  const user = db.prepare(`
+    UPDATE profiles SET
+      password_hash = ?, full_name = coalesce(?, full_name), invite_token = NULL,
+      invite_expires_at = NULL, updated_at = datetime('now')
+    WHERE invite_token IN (?, ?) AND julianday(invite_expires_at) > julianday('now')
+      AND password_hash IS NULL AND is_active = 1 AND id != ?
+    RETURNING id, email, full_name
+  `).get(hash, full_name || null, `sha256:${key}`, token, INITIAL_OWNER_ID) as AuthUser | undefined;
+  const activated = user ?? (password.length >= 8 ? redeemAccountLink(key, hash, 'invite', full_name) : undefined);
+  if (!activated) {
+    res.status(400).json({ error: 'Invalid or expired invitation' });
+    return;
+  }
+  sendSession(res, activated);
+});
+
+router.post('/accept', async (req, res) => {
+  const input = z.object({
+    token: linkToken,
+    password: passwordForNewMember,
+    purpose: z.enum(['invite', 'reset']).optional(),
+    full_name: fullName,
+  }).safeParse(req.body);
+  if (!input.success) {
+    res.status(400).json({ error: 'Check your link and use at least 8 characters.' });
+    return;
+  }
+  const { token, password, purpose, full_name } = input.data;
+  const hash = await bcrypt.hash(password, 10);
+  const user = redeemAccountLink(digest(token), hash, purpose, full_name);
+  if (!user) {
+    res.status(400).json({ error: 'Link expired or already used. Request a new link.' });
+    return;
+  }
+  res.json({ email: user.email });
+});
+
+router.post('/role', authMiddleware, requirePermission('team', 'write'), (req: AuthRequest, res) => {
+  const { user_id, role_id } = req.body ?? {};
+  const db = getDatabase();
+  if (typeof user_id !== 'string' || typeof role_id !== 'string' || !db.prepare('SELECT 1 FROM roles WHERE id = ?').get(role_id)) {
+    res.status(400).json({ error: 'Choose a valid user and role.' });
+    return;
+  }
+  if (user_id === req.user!.id || (!isOwner(req.user!.id) && (role_id === 'role-owner' || isOwner(user_id)))) {
+    res.status(403).json({ error: 'This role cannot be changed.' });
+    return;
+  }
+  if (!db.prepare('SELECT 1 FROM profiles WHERE id = ?').get(user_id)) {
+    res.status(404).json({ error: 'Member not found.' });
+    return;
+  }
+  db.transaction(() => {
+    db.prepare('DELETE FROM user_roles WHERE user_id = ? AND role_id != ?').run(user_id, role_id);
+    db.prepare(`
+      INSERT INTO user_roles (id, user_id, role_id) VALUES (?, ?, ?) ON CONFLICT (user_id, role_id) DO NOTHING
+    `).run(uuidv4(), user_id, role_id);
+  })();
+  res.json({ success: true });
 });
 
 // Create API key (server-side key generation)
-router.post('/api-keys', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireWrite = requirePermission('settings', 'write');
-  await requireWrite(req, res, async () => {
-    const { name, scopes, expires_at, user_id } = req.body;
+router.post('/api-keys', authMiddleware, requirePermission('settings','write'), async (req: AuthRequest, res: Response) => {
+  if (!isOwner(req.user!.id)) return void res.sendStatus(403);
+  const input = z.object({
+    name: z.string().trim().min(1),
+    scopes: z.array(z.string().min(1)).min(1).default(['*']),
+    expires_at: z.string().datetime().nullish(),
+    user_id: z.string().optional(),
+  }).safeParse(req.body);
+  if (!input.success) return void res.status(400).json({error:'Choose a name, scope and valid expiration.'});
+  const { name, scopes, expires_at, user_id } = input.data;
 
-    if (!name) {
-      res.status(400).json({ error: 'Key name is required' });
-      return;
-    }
+  // Generate a secure random key
+  const prefix = 'sk_live_';
+  const randomPart = randomBytes(24).toString('base64url');
+  const rawKey = prefix + randomPart;
 
-    // Generate a secure random key
-    const prefix = 'sk_live_';
-    const randomPart = randomBytes(24).toString('base64url');
-    const rawKey = prefix + randomPart;
+  // Hash the key for storage
+  const keyHash = createHash('sha256').update(rawKey).digest('hex');
+  const keyPrefix = rawKey.substring(0, 12);
 
-    // Hash the key for storage
-    const keyHash = createHash('sha256').update(rawKey).digest('hex');
-    const keyPrefix = rawKey.substring(0, 12);
+  const id = uuidv4();
+  const keyUserId = user_id || req.user!.id;
 
-    const id = uuidv4();
+  try {
+    getDatabase().prepare(
+      `INSERT INTO api_keys (id, name, key_hash, key_prefix, scopes, expires_at, user_id, created_by, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+    ).run(id, name, keyHash, keyPrefix, JSON.stringify(scopes), expires_at || null, keyUserId, req.user!.id);
 
-    // Never trust body.user_id blindly - it would let any authenticated user
-    // mint a key for someone else. Only honor it if the requester has
-    // team:write permission; otherwise the key is always scoped to themselves.
-    let keyUserId = req.user!.id;
-    if (user_id && user_id !== req.user!.id) {
-      const teamPermission = await getUserPermission(req.user!.id, 'team');
-      if (teamPermission === 'write') {
-        keyUserId = user_id;
-      }
-    }
-
-    try {
-      execute(
-        `INSERT INTO api_keys (id, name, key_hash, key_prefix, scopes, expires_at, user_id, created_by, is_active)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-        [
-          id,
-          name,
-          keyHash,
-          keyPrefix,
-          JSON.stringify(scopes || ['*']),
-          expires_at || null,
-          keyUserId,
-          req.user!.id
-        ]
-      );
-
-      // Return the raw key - this is the only time it will be shown
-      res.json({
-        id,
-        name,
-        key: rawKey,
-        key_prefix: keyPrefix,
-        scopes: scopes || ['*'],
-        expires_at: expires_at || null,
-        user_id: keyUserId
-      });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message || 'Failed to create API key' });
-    }
-  });
+    // Return the raw key - this is the only time it will be shown
+    res.json({
+      id,
+      name,
+      key: rawKey,
+      key_prefix: keyPrefix,
+      scopes,
+      expires_at: expires_at || null,
+      user_id: keyUserId
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to create API key' });
+  }
 });
 
 export default router;

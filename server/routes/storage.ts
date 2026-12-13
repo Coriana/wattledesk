@@ -2,8 +2,8 @@ import { Router, Response } from 'express';
 import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 import { join, extname, dirname, resolve, sep } from 'path';
-import { existsSync, mkdirSync, unlinkSync, readFileSync, writeFileSync, readdirSync, statSync } from 'fs';
-import { authMiddleware, AuthRequest } from '../middleware/auth.js';
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { authMiddleware, fileReader, getUserPermission, requirePermission, type AuthRequest } from '../middleware/auth.js';
 
 /** Express route params can be typed string | string[]; take the first value. */
 function asParam(value: string | string[] | undefined): string {
@@ -20,9 +20,13 @@ const UPLOAD_DIR = process.env.UPLOAD_DIR || join(process.cwd(), 'server', 'uplo
  * result cannot escape the bucket directory. Returns null if it would.
  */
 function resolveWithinBucket(bucket: string, relPath: string): string | null {
+  if (typeof relPath !== 'string' || relPath.includes('\\') || relPath.includes('\0')
+    || relPath.split('/').some(part => !part || part === '.' || part === '..')) {
+    return null;
+  }
   const bucketRoot = resolve(UPLOAD_DIR, bucket);
   const full = resolve(bucketRoot, relPath);
-  if (full !== bucketRoot && !full.startsWith(bucketRoot + sep)) {
+  if (!full.startsWith(bucketRoot + sep)) {
     return null;
   }
   return full;
@@ -40,21 +44,14 @@ for (const bucket of buckets) {
 // Configure multer for file uploads - use memory storage to handle custom paths
 const memoryStorage = multer.memoryStorage();
 
-// Also keep disk storage for simple uploads
-const diskStorage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    const bucket = asParam(req.params.bucket);
-    if (!buckets.includes(bucket)) {
-      cb(new Error('Invalid bucket'), '');
-      return;
-    }
-    cb(null, join(UPLOAD_DIR, bucket));
-  },
-  filename: (req, file, cb) => {
-    const uniqueName = `${uuidv4()}${extname(file.originalname)}`;
-    cb(null, uniqueName);
-  }
-});
+function fileResource(bucket:string, path:string) {
+  if (bucket==='branding') return 'settings';
+  if (bucket==='kb-files') return 'kb';
+  if (bucket==='documents' || path.startsWith('assets/')) return 'assets';
+  if (path.startsWith('receipts/')) return 'purchases';
+  if (path.startsWith('items/')) return 'inventory';
+  return 'settings';
+}
 
 const upload = multer({
   storage: memoryStorage,
@@ -83,7 +80,7 @@ const upload = multer({
 });
 
 // Upload file to bucket
-router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest, res: Response) => {
+router.post('/:bucket', authMiddleware, upload.single('file'), async (req: AuthRequest, res: Response) => {
   const bucket = asParam(req.params.bucket);
 
   if (!buckets.includes(bucket)) {
@@ -101,13 +98,14 @@ router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest
   if (!filePath) {
     filePath = `${uuidv4()}${extname(req.file.originalname)}`;
   }
-
   // Ensure the resolved write location stays inside the bucket directory
   const fullPath = resolveWithinBucket(bucket, filePath);
   if (!fullPath) {
     res.status(400).json({ error: 'Invalid path' });
     return;
   }
+
+  if (await getUserPermission(req.user!.id, fileResource(bucket, filePath)) !== 'write') return void res.sendStatus(403);
 
   // Ensure the directory exists
   const fullDir = dirname(fullPath);
@@ -130,8 +128,7 @@ router.post('/:bucket', authMiddleware, upload.single('file'), (req: AuthRequest
   });
 });
 
-// Get file from bucket (simple filename)
-router.get('/:bucket/:filename', (req, res) => {
+router.get('/:bucket/:filename', async (req, res) => {
   const bucket = asParam(req.params.bucket);
   const filename = asParam(req.params.filename);
 
@@ -146,16 +143,27 @@ router.get('/:bucket/:filename', (req, res) => {
     return;
   }
 
-  if (!existsSync(filePath)) {
+  const branding = bucket === 'branding' || (bucket === 'images' && filename.startsWith('branding/'));
+  if (!branding) {
+    const user = fileReader(req);
+    if (!user) return void res.sendStatus(401);
+    if (await getUserPermission(user, fileResource(bucket, filename)) === 'none') return void res.sendStatus(403);
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
     res.status(404).json({ error: 'File not found' });
     return;
   }
 
+  res.setHeader('X-Content-Type-Options','nosniff');
+  if (extname(filename).toLowerCase() !== '.pdf') {
+    res.setHeader('Content-Security-Policy',"sandbox; default-src 'none'; style-src 'unsafe-inline'");
+  }
   res.sendFile(filePath);
 });
 
 // Delete file from bucket
-router.delete('/:bucket/:filename', authMiddleware, (req: AuthRequest, res: Response) => {
+router.delete('/:bucket/:filename', authMiddleware, async (req: AuthRequest, res: Response) => {
   const bucket = asParam(req.params.bucket);
   const filename = asParam(req.params.filename);
 
@@ -169,6 +177,8 @@ router.delete('/:bucket/:filename', authMiddleware, (req: AuthRequest, res: Resp
     res.status(400).json({ error: 'Invalid path' });
     return;
   }
+
+  if (await getUserPermission(req.user!.id, fileResource(bucket, filename)) !== 'write') return void res.sendStatus(403);
 
   if (!existsSync(filePath)) {
     // File doesn't exist, but that's fine for delete
@@ -185,7 +195,7 @@ router.delete('/:bucket/:filename', authMiddleware, (req: AuthRequest, res: Resp
 });
 
 // List files in bucket
-router.get('/:bucket', authMiddleware, (req: AuthRequest, res: Response) => {
+router.get('/:bucket', authMiddleware, requirePermission('settings', 'read'), (req: AuthRequest, res: Response) => {
   const bucket = asParam(req.params.bucket);
 
   if (!buckets.includes(bucket)) {

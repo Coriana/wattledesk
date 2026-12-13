@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import Markdown from 'react-markdown';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Search, BookOpen, Rocket, HelpCircle, ChevronRight } from 'lucide-react';
@@ -25,18 +27,19 @@ const docSections: DocSection[] = [
     articles: [
       {
         id: 'welcome',
-        title: 'Welcome & Dashboard Overview',
-        content: `Welcome to WorkFlow! Your dashboard provides a quick overview of your business at a glance.
+        title: 'From a new client to a paid job',
+        content: `Start on **Today**. Select a total to see the records behind it, or press **Ctrl K** (⌘ K on Mac) to search.
 
-**Key Dashboard Elements:**
-- **Revenue metrics** - Track monthly income and outstanding invoices
-- **Recent activity** - See latest jobs, invoices, and payments
-- **Quick actions** - Create new clients, jobs, or invoices with one click
+1. Choose **Create → New client** and enter contact and billing details.
+2. Open the client, choose **New job** and set a rate. Log billable time and expenses on the job.
+3. Choose **Review & invoice**, check the dates and tax, then **Preview** and **Save draft**.
+4. **Email invoice** sends it through your configured mail server. If you delivered the invoice yourself, choose **Mark as sent**.
+5. Choose **Record payment** and select the deposit account. Record partial payments as they arrive.
+6. Open the account under **Banking**, import the statement CSV and match the payment under **Reconcile**.
 
-**Getting oriented:**
-1. Use the sidebar to navigate between modules
-2. Click on any card to drill down into details
-3. Use the search bar to find specific records`,
+**Finding your way back**
+
+Pin a page with the star in the sidebar. Use **Save view** to keep a filter or sort order. On a phone, **More** opens the full menu.`,
       },
       {
         id: 'company-setup',
@@ -178,7 +181,8 @@ Use tags to categorize and filter jobs (e.g., "Website", "Support", "Consulting"
 - **Partial** - Some payment received
 - **Paid** - Fully paid
 - **Overdue** - Past due date
-- **Cancelled** - Voided invoice
+- **Void** - Cancelled without a payment
+- **Written off** - Remaining debt removed from receivables
 
 **Recording Payments:**
 1. Open the invoice
@@ -201,12 +205,12 @@ Track payments by method (Bank Transfer, Cash, Card, etc.) for reconciliation.`,
 4. Set opening balance
 
 **Importing Transactions:**
-1. Download CSV/OFX from your bank
-2. Click "Import" on the account
+1. Download a CSV from your bank
+2. Click **Import CSV** on the account
 3. Review and confirm transactions
 
 **Reconciliation:**
-Match bank transactions to invoices and payments to ensure your records are accurate.`,
+Match incoming deposits to payments and withdrawals to purchases. Check the date and reference before confirming an exact amount. Undo a match to return the entry to the queue.`,
       },
       {
         id: 'inventory',
@@ -312,15 +316,16 @@ Most reports support date ranges and additional filters.`,
 
 **Adding Team Members:**
 1. Go to **Team** in the sidebar
-2. Click **Invite Member**
-3. Enter their email
-4. Assign a role
+2. Click **Add member**
+3. Enter their email and choose a role
+4. Set an initial password or enable **Invite with a link**. Copy the invitation link to share it directly. If SMTP is configured, WattleDesk also emails the link.
 
 **Roles & Permissions:**
 Define what each role can access:
 - **View** - Read-only access
 - **Edit** - Create and modify records
-- **Admin** - Full access including settings
+- **Admin** - Manage the team and daily operations, with read-only settings by default
+- **Owner** - Manage permissions, API keys and workspace settings
 
 **Custom Roles:**
 Create roles tailored to your workflow (e.g., "Accountant" with access only to invoices and banking).`,
@@ -343,9 +348,9 @@ Create roles tailored to your workflow (e.g., "Accountant" with access only to i
 4. Check your inbox for a reset link
 5. Click the link and enter a new password
 
-**Note:** The reset link expires after 1 hour. If it expires, request a new one.
+**Note:** The reset link expires after 30 minutes. If it expires, request a new one.
 
-If you're already logged in and want to change your password, this feature is coming soon to Settings.`,
+If you're already signed in, open your avatar and choose **My profile** to change your password.`,
       },
       {
         id: 'add-team',
@@ -353,12 +358,12 @@ If you're already logged in and want to change your password, this feature is co
         content: `To add team members:
 
 1. Go to **Team** in the sidebar
-2. Click **Invite Member**
+2. Click **Add member**
 3. Enter their email address
 4. Select their role (determines permissions)
-5. Click **Send Invite**
+5. Enable **Send an email invitation** and click **Send invitation**
 
-The new member will receive an email to set up their account.
+Invitations require email configuration and expire after 48 hours. You can also set an initial password with **Create member**.
 
 **Permissions:**
 Team members can only see what their role allows. Configure roles in **Roles** settings.`,
@@ -444,10 +449,8 @@ Locations help you organize work geographically.`,
 
 export default function Docs() {
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedArticle, setSelectedArticle] = useState<{
-    sectionId: string;
-    articleId: string;
-  } | null>(null);
+  const [params,setParams] = useSearchParams();
+  const articleId = params.get('article') || 'welcome';
 
   const filteredSections = docSections
     .map((section) => ({
@@ -460,21 +463,19 @@ export default function Docs() {
     }))
     .filter((section) => section.articles.length > 0);
 
-  const currentArticle = selectedArticle
-    ? docSections
-        .find((s) => s.id === selectedArticle.sectionId)
-        ?.articles.find((a) => a.id === selectedArticle.articleId)
-    : null;
+  const section = docSections.find(s=>s.articles.some(a=>a.id===articleId)) || docSections[0];
+  const currentArticle = section.articles.find(a=>a.id===articleId) || section.articles[0];
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] -m-8">
+    <div className="grid items-start gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
       {/* Sidebar */}
-      <div className="w-72 border-r bg-muted/30 flex flex-col">
+      <div className="panel lg:sticky lg:top-20">
         <div className="p-4 border-b">
-          <h1 className="text-lg font-semibold mb-3">Help & Documentation</h1>
+          <h1 className="mb-3">Help & docs</h1>
           <div className="relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
+              aria-label="Search docs"
               placeholder="Search docs..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -483,9 +484,10 @@ export default function Docs() {
           </div>
         </div>
 
-        <ScrollArea className="flex-1">
+        <ScrollArea className="h-44 lg:h-[calc(100dvh-16rem)]">
           <div className="p-2">
-            <Accordion type="multiple" defaultValue={['getting-started', 'features', 'faq']}>
+            {!filteredSections.length && <p className="p-3 text-muted-foreground">No matching articles.</p>}
+            <Accordion type="multiple" defaultValue={docSections.map(s=>s.id)}>
               {filteredSections.map((section) => (
                 <AccordionItem key={section.id} value={section.id} className="border-none">
                   <AccordionTrigger className="py-2 px-2 hover:bg-muted rounded-md hover:no-underline">
@@ -499,15 +501,14 @@ export default function Docs() {
                       {section.articles.map((article) => (
                         <button
                           key={article.id}
-                          onClick={() =>
-                            setSelectedArticle({
-                              sectionId: section.id,
-                              articleId: article.id,
-                            })
-                          }
+                          aria-current={article.id===currentArticle.id ? 'page':undefined}
+                          onClick={()=>{
+                            setParams({article:article.id});
+                            document.getElementById('help-article')?.focus();
+                          }}
                           className={cn(
                             'w-full text-left text-sm py-1.5 px-2 rounded-md transition-colors',
-                            selectedArticle?.articleId === article.id
+                            currentArticle.id === article.id
                               ? 'bg-primary text-primary-foreground'
                               : 'text-muted-foreground hover:text-foreground hover:bg-muted'
                           )}
@@ -525,69 +526,19 @@ export default function Docs() {
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-auto">
-        {currentArticle ? (
-          <div className="max-w-3xl mx-auto p-8">
+      <article id="help-article" tabIndex={-1} className="panel scroll-mt-20 p-5 sm:p-8">
             <div className="flex items-center gap-2 text-sm text-muted-foreground mb-4">
               <span>
-                {docSections.find((s) => s.id === selectedArticle?.sectionId)?.title}
+                {section.title}
               </span>
               <ChevronRight className="h-4 w-4" />
               <span className="text-foreground">{currentArticle.title}</span>
             </div>
-            <h1 className="text-2xl font-bold mb-6">{currentArticle.title}</h1>
-            <div className="prose prose-sm dark:prose-invert max-w-none">
-              {currentArticle.content.split('\n\n').map((paragraph, idx) => {
-                if (paragraph.startsWith('**') && paragraph.endsWith('**')) {
-                  return (
-                    <h3 key={idx} className="text-lg font-semibold mt-6 mb-3">
-                      {paragraph.slice(2, -2)}
-                    </h3>
-                  );
-                }
-                if (paragraph.startsWith('- ')) {
-                  const items = paragraph.split('\n').filter((l) => l.startsWith('- '));
-                  return (
-                    <ul key={idx} className="list-disc pl-5 space-y-1">
-                      {items.map((item, i) => (
-                        <li key={i} dangerouslySetInnerHTML={{ __html: formatText(item.slice(2)) }} />
-                      ))}
-                    </ul>
-                  );
-                }
-                if (/^\d+\. /.test(paragraph)) {
-                  const items = paragraph.split('\n').filter((l) => /^\d+\. /.test(l));
-                  return (
-                    <ol key={idx} className="list-decimal pl-5 space-y-1">
-                      {items.map((item, i) => (
-                        <li key={i} dangerouslySetInnerHTML={{ __html: formatText(item.replace(/^\d+\. /, '')) }} />
-                      ))}
-                    </ol>
-                  );
-                }
-                return (
-                  <p key={idx} className="mb-4" dangerouslySetInnerHTML={{ __html: formatText(paragraph) }} />
-                );
-              })}
+            <h2 className="mb-6 text-xl font-semibold">{currentArticle.title}</h2>
+            <div className="max-w-prose space-y-4 break-words leading-7 [&_li]:mb-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5">
+              <Markdown>{currentArticle.content}</Markdown>
             </div>
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center h-full text-center p-8">
-            <BookOpen className="h-16 w-16 text-muted-foreground mb-4" />
-            <h2 className="text-xl font-semibold mb-2">Welcome to the Help Center</h2>
-            <p className="text-muted-foreground max-w-md">
-              Select a topic from the sidebar to get started, or use the search bar to find
-              what you're looking for.
-            </p>
-          </div>
-        )}
-      </div>
+      </article>
     </div>
   );
-}
-
-function formatText(text: string): string {
-  return text
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`(.+?)`/g, '<code class="bg-muted px-1 py-0.5 rounded text-sm">$1</code>');
 }

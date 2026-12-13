@@ -15,7 +15,9 @@ function needsQuoting(value: string): boolean {
 /** Escape a single value for inclusion in a CSV row. */
 export function csvEscape(value: CsvValue): string {
   if (value === null || value === undefined) return '';
-  const str = typeof value === 'number' ? String(value) : value;
+  const str = typeof value === 'string' && /^\s*[+=@-]/.test(value)
+    ? `'${value}`
+    : String(value);
   if (needsQuoting(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -46,5 +48,5 @@ export function downloadCsv(filename: string, headers: string[], rows: CsvValue[
   link.click();
   document.body.removeChild(link);
 
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

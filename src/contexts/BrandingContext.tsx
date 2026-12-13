@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { customAppName, DEFAULT_APP_NAME } from '@/lib/branding';
 
 interface BrandingSettings {
   appName: string;
@@ -18,7 +19,7 @@ interface BrandingContextType {
 }
 
 const defaultBranding: BrandingSettings = {
-  appName: 'WorkFlow',
+  appName: DEFAULT_APP_NAME,
   logoUrl: null,
   faviconUrl: null,
   companyName: 'My Company',
@@ -65,7 +66,7 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
 
         setBranding({
-          appName: data.app_name || 'WorkFlow',
+          appName: customAppName(data.app_name) || DEFAULT_APP_NAME,
           logoUrl: data.logo_url,
           faviconUrl: data.favicon_url,
           companyName: data.name || 'My Company',
@@ -86,18 +87,9 @@ export const BrandingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Update favicon dynamically
   useEffect(() => {
-    if (branding.faviconUrl) {
-      const link = document.querySelector("link[rel~='icon']") as HTMLLinkElement;
-      if (link) {
-        link.href = branding.faviconUrl;
-      }
-    }
+    const link = document.querySelector<HTMLLinkElement>("link[rel~='icon']");
+    if (link) link.href = branding.faviconUrl || '/mark.svg';
   }, [branding.faviconUrl]);
-
-  // Update document title
-  useEffect(() => {
-    document.title = branding.appName;
-  }, [branding.appName]);
 
   const formatCurrency = (amount: number) => {
     try {

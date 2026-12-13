@@ -1,17 +1,12 @@
+import { Button } from '@/components/ui/button';
+import { downloadCsv } from '@/lib/csv';
 import { useState, useEffect } from 'react';
+import { useBranding } from '@/contexts/BrandingContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { supabase } from '@/integrations/supabase/client';
 import { Link } from 'react-router-dom';
-import { Download } from 'lucide-react';
-import { useBranding } from '@/contexts/BrandingContext';
-import { downloadCsv } from '@/lib/csv';
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
 
 interface InventoryItem {
   id: string;
@@ -27,9 +22,12 @@ interface InventoryItem {
   reorder_level: number;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export default function InventoryValuationReport() {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<InventoryItem[]>([]);
+
   const { formatCurrency } = useBranding();
 
   const fetchReport = async () => {
@@ -89,6 +87,8 @@ export default function InventoryValuationReport() {
     };
   });
 
+  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
+
   function getStatusLabel(item: InventoryItem): string {
     if (!item.is_active) return 'Inactive';
     if (item.current_stock <= item.reorder_level) return 'Low Stock';
@@ -112,10 +112,9 @@ export default function InventoryValuationReport() {
     downloadCsv('inventory-valuation.csv', headers, rows);
   }
 
-  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
-
   return (
     <div className="space-y-6">
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
       <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-4">
         <Card>
           <CardHeader className="pb-2">
@@ -214,12 +213,8 @@ export default function InventoryValuationReport() {
       </Card>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader>
           <CardTitle>Item Details</CardTitle>
-          <Button variant="outline" onClick={handleExportCsv} disabled={items.length === 0}>
-            <Download className="h-4 w-4 mr-2" />
-            Export CSV
-          </Button>
         </CardHeader>
         <CardContent>
           <Table>

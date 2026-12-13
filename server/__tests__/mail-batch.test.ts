@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, login } from './helpers.js';
+import { markSent, saveDraft } from './billingFixtures.js';
 
 /**
  * Exercises the batched invoice-send route (`POST /api/mail/send-invoices`).
@@ -45,29 +46,19 @@ beforeAll(async () => {
   expect(clientNoEmail.status).toBe(201);
   clientNoEmailId = clientNoEmail.body.id;
 
-  const invoiceWithEmail = await auth(request(app).post('/api/invoices')).send({
+  const invoiceWithEmail = await saveDraft(app, token, {
     invoice_number: INVOICE_WITH_EMAIL,
     client_id: clientWithEmailId,
-    issue_date: '2026-07-01',
-    due_date: '2026-08-01',
-    subtotal: 100,
-    tax_total: 10,
-    total: 110,
-  });
-  expect(invoiceWithEmail.status).toBe(201);
+  }).expect(200);
   invoiceWithEmailId = invoiceWithEmail.body.id;
+  await markSent(app, token, invoiceWithEmailId);
 
-  const invoiceNoEmail = await auth(request(app).post('/api/invoices')).send({
+  const invoiceNoEmail = await saveDraft(app, token, {
     invoice_number: INVOICE_NO_EMAIL,
     client_id: clientNoEmailId,
-    issue_date: '2026-07-02',
-    due_date: '2026-08-02',
-    subtotal: 50,
-    tax_total: 5,
-    total: 55,
-  });
-  expect(invoiceNoEmail.status).toBe(201);
+  }).expect(200);
   invoiceNoEmailId = invoiceNoEmail.body.id;
+  await markSent(app, token, invoiceNoEmailId);
 });
 
 describe('POST /api/mail/send-invoices', () => {

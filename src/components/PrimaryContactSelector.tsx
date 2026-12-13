@@ -1,126 +1,102 @@
-import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { supabase } from '@/integrations/supabase/client';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/contexts/AuthContext';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { supabase } from '@/integrations/supabase/client';
+import { unwrap } from '@/lib/records';
 import type { Tables } from '@/integrations/supabase/types';
 
-type Contact = Tables<'contacts'>;
-type ContactAffiliation = Tables<'contact_affiliations'> & { contacts: Contact | null };
+type EntityType = 'client' | 'vendor';
+type Affiliation = Tables<'contact_affiliations'> & { contacts: Tables<'contacts'> | null };
+type ContactFields = Pick<Tables<'clients'>, 'contact_name' | 'contact_email' | 'contact_phone'>;
 
-interface PrimaryContactSelectorProps {
-  entityType: 'client' | 'vendor';
-  entityId: string;
-}
+export function useOrganizationAffiliations(entityType: EntityType, entityId: string) {
+  const { user } = useAuth();
+  const { canRead } = usePermissions();
 
-/**
- * "Who's the primary contact for this client/vendor" panel: a Select of
- * every *currently* affiliated person (end_date null), backed directly by
- * contact_affiliations.is_primary (clear-then-set, scoped to this entity).
- * Choosing "None" just clears the current primary without picking a new one.
- */
-export default function PrimaryContactSelector({ entityType, entityId }: PrimaryContactSelectorProps) {
-  const { toast } = useToast();
-  const entityColumn = entityType === 'client' ? 'client_id' : 'vendor_id';
-
-  const [affiliations, setAffiliations] = useState<ContactAffiliation[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [updating, setUpdating] = useState(false);
-
-  useEffect(() => {
-    fetchAffiliations();
-  }, [entityType, entityId]);
-
-  async function fetchAffiliations() {
-    const { data, error } = await supabase
+  return useQuery({
+    queryKey: ['affiliated-contacts', user?.id, entityType, entityId],
+    enabled: Boolean(user && entityId && canRead('clients')),
+    queryFn: async (): Promise<Affiliation[]> => unwrap(await supabase
       .from('contact_affiliations')
       .select('*, contacts(*)')
-      .eq(entityColumn, entityId)
-      .is('end_date', null)
-      .order('is_primary', { ascending: false });
+      .eq(entityType === 'client' ? 'client_id' : 'vendor_id', entityId)
+      .order('start_date', { ascending: false })),
+  });
+}
 
-    if (error) {
-      console.error('Error fetching affiliated contacts:', error);
-    }
-    setAffiliations((data || []) as ContactAffiliation[]);
-    setLoading(false);
+export function useRefreshContacts() {
+  const queryClient = useQueryClient();
+  return () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['affiliated-contacts'] }),
+    queryClient.invalidateQueries({ queryKey: ['contacts'] }),
+    queryClient.invalidateQueries({ queryKey: ['contacts-searchable'] }),
+    queryClient.invalidateQueries({
+      predicate: ({ queryKey }) => queryKey[0] === 'list' && ['clients', 'vendors', 'invoices'].includes(
+        (queryKey[2] as { resource?: string } | undefined)?.resource,
+      ),
+    }),
+  ]);
+}
+
+export async function setPrimaryAffiliation(entityType: EntityType, entityId: string, affiliationId?: string) {
+  const entityColumn = entityType === 'client' ? 'client_id' : 'vendor_id';
+  if (affiliationId) {
+    // The database demotes the old primary atomically with this update.
+    const updated = unwrap(await supabase.from('contact_affiliations')
+      .update({ is_primary: true }).in('id', [affiliationId]).eq(entityColumn, entityId).is('end_date', null));
+    if (!updated.length) throw new Error('This affiliation is no longer current.');
+    return;
   }
 
-  const primary = affiliations.find((a) => a.is_primary);
+  unwrap(await supabase.from('contact_affiliations').update({ is_primary: false })
+    .eq(entityColumn, entityId).eq('is_primary', true).is('end_date', null));
+}
 
-  async function handleChange(value: string) {
-    setUpdating(true);
+export default function PrimaryContactSelector({ entityType, entityId, fields }: {
+  entityType: EntityType;
+  entityId: string;
+  fields: Partial<ContactFields>;
+}) {
+  const { toast } = useToast();
+  const { canWrite } = usePermissions();
+  const { data, isLoading, isError } = useOrganizationAffiliations(entityType, entityId);
+  const refreshContacts = useRefreshContacts();
+  const writable = canWrite('clients') && canWrite(entityType === 'client' ? 'clients' : 'vendors');
+  const current = data?.filter(affiliation => !affiliation.end_date) ?? [];
+  const primary = current.find(affiliation => affiliation.is_primary);
+  const update = useMutation({
+    mutationFn: (value: string) => setPrimaryAffiliation(entityType, entityId, value === 'none' ? undefined : value),
+    onError: error => toast({ title: 'Could not update primary contact', description: error.message, variant: 'destructive' }),
+    onSettled: refreshContacts,
+  });
 
-    // Clear-then-set, scoped to this entity only - a person can still be
-    // primary elsewhere at the same time (overlapping affiliations, e.g. a
-    // contractor at more than one client), so this never touches other orgs.
-    await supabase
-      .from('contact_affiliations')
-      .update({ is_primary: false })
-      .eq(entityColumn, entityId)
-      .eq('is_primary', true)
-      .is('end_date', null);
+  const contact = primary?.contacts;
+  const name = data ? contact?.name : fields.contact_name;
+  const email = data ? contact?.email : fields.contact_email;
+  const phone = data ? contact?.phone : fields.contact_phone;
 
-    if (value !== 'none') {
-      const { error } = await supabase
-        .from('contact_affiliations')
-        .update({ is_primary: true })
-        .eq('id', value);
-
-      if (error) {
-        toast({ title: 'Error', description: error.message, variant: 'destructive' });
-        setUpdating(false);
-        await fetchAffiliations();
-        return;
-      }
-    }
-
-    toast({ title: 'Success', description: 'Primary contact updated' });
-    await fetchAffiliations();
-    setUpdating(false);
-  }
-
-  if (loading) {
-    return (
-      <div className="space-y-2">
-        <Label>Primary Contact</Label>
-        <div className="h-10 bg-muted animate-pulse rounded-md" />
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-2">
-      <Label>Primary Contact</Label>
-      {affiliations.length > 0 ? (
-        <Select value={primary?.id ?? 'none'} onValueChange={handleChange} disabled={updating}>
-          <SelectTrigger>
-            <SelectValue placeholder="Select a contact" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="none">None</SelectItem>
-            {affiliations.map((a) => (
-              <SelectItem key={a.id} value={a.id}>
-                {a.contacts?.name ?? 'Unknown'}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      ) : (
-        <p className="text-sm text-muted-foreground">
-          No contacts affiliated yet. Add contacts in the Contacts tab.
-        </p>
-      )}
-      {primary?.contacts && (
-        <div className="text-sm space-y-0.5 pt-1">
-          <Link to={`/contacts/${primary.contacts.id}`} className="font-medium hover:underline">
-            {primary.contacts.name}
-          </Link>
-          {primary.contacts.email && <p className="text-muted-foreground">{primary.contacts.email}</p>}
-          {primary.contacts.phone && <p className="text-muted-foreground">{primary.contacts.phone}</p>}
-        </div>
-      )}
-    </div>
-  );
+  return <div className="space-y-2">
+    <h2 className="section-title">Primary contact</h2>
+    {isLoading ? <p className="text-sm text-muted-foreground">Loading contact…</p> : <>
+      {contact ? <Link className="quiet-link block font-medium" to={`/contacts/${contact.id}`}>{name}</Link>
+        : <p>{name || 'No primary contact'}</p>}
+      {email && <a className="quiet-link block break-all text-sm" href={`mailto:${email}`}>{email}</a>}
+      {phone && <a className="quiet-link block text-sm" href={`tel:${phone}`}>{phone}</a>}
+    </>}
+    {isError && <p className="text-sm text-muted-foreground">Could not load affiliations.</p>}
+    {writable && data && (current.length ? (
+      <Select value={primary?.id ?? 'none'} onValueChange={value => update.mutate(value)} disabled={update.isPending}>
+        <SelectTrigger aria-label="Primary contact"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="none">None</SelectItem>
+          {current.map(affiliation => <SelectItem key={affiliation.id} value={affiliation.id}>
+            {affiliation.contacts?.name ?? 'Unknown contact'}{affiliation.title && ` · ${affiliation.title}`}
+          </SelectItem>)}
+        </SelectContent>
+      </Select>
+    ) : <p className="text-sm text-muted-foreground">Add or link someone from the Contacts tab.</p>)}
+  </div>;
 }

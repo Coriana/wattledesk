@@ -1,8 +1,33 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { createHmac, randomBytes } from 'node:crypto';
 import { queryOne } from '../db/database.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'local-dev-secret-change-in-production';
+const JWT_SECRET = process.env.JWT_SECRET || randomBytes(32).toString('hex');
+
+// Images, embedded PDFs and direct download links cannot add bearer headers.
+// Give these requests a read-only credential scoped to this workspace's files.
+const fileKey = createHmac('sha256', JWT_SECRET).update('storage-read').digest();
+const fileCookie = `flow_files_${fileKey.toString('hex').slice(0, 12)}`;
+const fileOptions = { path: '/api/storage', httpOnly: true, sameSite: 'strict' as const, secure: process.env.APP_URL?.startsWith('https://') };
+
+export function setFileSession(res: Response, token?: string) {
+  if (!token) return res.clearCookie(fileCookie, fileOptions);
+  const { id, exp } = jwt.decode(token) as jwt.JwtPayload;
+  const credential = jwt.sign({ sub: id, exp }, fileKey);
+  res.cookie(fileCookie, credential, { ...fileOptions, expires: new Date(exp * 1000) });
+}
+
+export function fileReader(req: Request): string | null {
+  if (req.headers.authorization) return verifyToken(req.headers.authorization.replace(/^Bearer /, ''))?.id ?? null;
+  const cookie = req.headers.cookie?.split(/;\s*/).find(part => part.startsWith(`${fileCookie}=`));
+  if (!cookie) return null;
+  try {
+    return (jwt.verify(cookie.slice(fileCookie.length + 1), fileKey) as jwt.JwtPayload).sub;
+  } catch {
+    return null;
+  }
+}
 
 export interface AuthUser {
   id: string;
@@ -85,6 +110,7 @@ export async function getUserPermission(userId: string, resourceName: string): P
   const result = queryOne<{ permission: string }>(`
     SELECT rp.permission
     FROM user_roles ur
+    JOIN profiles p ON p.id = ur.user_id AND p.is_active = 1
     JOIN role_permissions rp ON rp.role_id = ur.role_id
     JOIN resources r ON r.id = rp.resource_id
     WHERE ur.user_id = ? AND r.name = ?

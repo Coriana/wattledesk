@@ -50,13 +50,11 @@ EXPOSE 3001
 
 ENV NODE_ENV=production \
     API_PORT=3001 \
-    DATABASE_PATH=/app/data/app.db \
-    JWT_SECRET=change-me-in-production \
-    CORS_ORIGIN=*
+    DATABASE_PATH=/app/data/app.db
 
 RUN mkdir -p /app/data /app/server/uploads
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget -qO- http://localhost:3001/api/health || exit 1
+    CMD wget -qO- "http://127.0.0.1:${API_PORT}/api/health" || exit 1
 
 CMD ["npx", "tsx", "server/index.ts"]

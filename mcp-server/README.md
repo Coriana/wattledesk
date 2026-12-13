@@ -1,7 +1,7 @@
-# clientflow-mcp
+# wattledesk-mcp
 
 A local [MCP](https://modelcontextprotocol.io) server that lets an AI agent (Claude Desktop,
-etc.) drive the **Client Flow** app through its external REST API (`/api/external`) using a
+etc.) drive the **WattleDesk** app through its external REST API (`/api/external`) using a
 scoped API key. It exposes generic CRUD tools over every resource the external API supports.
 
 > **Security:** this server adds no privileges. Every call is gated server-side by the API
@@ -11,7 +11,7 @@ scoped API key. It exposes generic CRUD tools over every resource the external A
 ## Requirements
 
 - Node.js 18+
-- A running Client Flow server
+- A running WattleDesk server
 - An API key created in the app at **/api-keys**
 
 ## Build
@@ -28,10 +28,11 @@ Two environment variables:
 
 | Variable             | Example                       | Notes                                              |
 | -------------------- | ----------------------------- | -------------------------------------------------- |
-| `CLIENTFLOW_API_URL` | `http://localhost:3001/api`   | Base URL of the app (with or without trailing `/api`). |
-| `CLIENTFLOW_API_KEY` | `sk_live_...`                 | An API key from `/api-keys`.                       |
+| `WATTLEDESK_API_URL` | `http://localhost:3001/api`   | Base URL of the app (with or without trailing `/api`). |
+| `WATTLEDESK_API_KEY` | `sk_live_...`                 | An API key from `/api-keys`.                       |
 
-The server refuses to start if either is missing (and never prints the key).
+Legacy `CLIENTFLOW_API_URL` and `CLIENTFLOW_API_KEY` are accepted as fallbacks.
+The server refuses to start if either setting is missing (and never prints the key).
 
 ## Add to Claude Desktop
 
@@ -40,12 +41,12 @@ Add this to your `claude_desktop_config.json` (adjust the path to `dist/index.js
 ```json
 {
   "mcpServers": {
-    "clientflow": {
+    "wattledesk": {
       "command": "node",
       "args": ["/absolute/path/to/mcp-server/dist/index.js"],
       "env": {
-        "CLIENTFLOW_API_URL": "http://localhost:3001/api",
-        "CLIENTFLOW_API_KEY": "sk_live_replace_me"
+        "WATTLEDESK_API_URL": "http://localhost:3001/api",
+        "WATTLEDESK_API_KEY": "sk_live_replace_me"
       }
     }
   }
@@ -88,6 +89,8 @@ The tests cover URL normalization and the actionable error-message mapping (no n
 
 ## Notes / limitations
 
+- Profiles and payments are read-only. Invoice writes are limited to unpaid drafts.
+  Use WattleDesk to issue invoices, record payments and reconcile imported transactions.
 - The list endpoint returns at most 100 rows and supports no server-side filtering or
   pagination — retrieve the set and filter client-side.
 - `get_record` returns `null` (not an error) when no record matches the id.

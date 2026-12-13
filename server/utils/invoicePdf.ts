@@ -1,6 +1,7 @@
 import PDFDocument from 'pdfkit';
 import { queryAll, queryOne } from '../db/database.js';
 import { formatDisplayDate } from './dates.js';
+import { invoiceIssuer } from './invoice.js';
 
 /**
  * Server-side invoice PDF rendering (pdfkit — pure JS, built-in standard
@@ -18,6 +19,7 @@ export interface InvoiceData {
   clientCredit: number;
   companyDisplayName: string;
   displayAbn: string | null;
+  paymentDetails: string;
 }
 
 /** Gather everything needed to render one invoice. Returns null if the invoice doesn't exist. */
@@ -34,12 +36,9 @@ export function gatherInvoiceData(invoiceId: string): InvoiceData | null {
   const job = invoice.job_id
     ? queryOne<any>('SELECT * FROM jobs WHERE id = ?', [invoice.job_id]).data
     : null;
-  const tradingName = job?.trading_name_id
-    ? queryOne<any>('SELECT * FROM trading_names WHERE id = ?', [job.trading_name_id]).data
-    : null;
-
   const lines = queryAll<any>('SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY sort_order', [invoiceId]).data || [];
   const company = queryOne<any>('SELECT * FROM company_settings LIMIT 1').data || {};
+  const issuer = invoiceIssuer(job?.trading_name_id, company);
 
   // Get the default tax name from tax_rates or use "GST" as fallback
   const defaultTaxRate = company?.default_tax_rate_id
@@ -47,41 +46,21 @@ export function gatherInvoiceData(invoiceId: string): InvoiceData | null {
     : null;
   const taxDisplayName = lines[0]?.tax_name || defaultTaxRate?.name || 'GST';
 
-  let clientCredit = 0;
-  if (invoice.client_id) {
-    const creditInvoices = queryAll<any>(
-      `SELECT total, amount_paid, status FROM invoices
-       WHERE client_id = ? AND id != ? AND status IN ('paid', 'partially_paid', 'sent', 'overdue')`,
-      [invoice.client_id, invoiceId]
-    ).data || [];
-
-    clientCredit = creditInvoices.reduce((sum: number, inv: any) => {
-      const overpayment = (inv.amount_paid || 0) - (inv.total || 0);
-      return sum + (overpayment > 0 ? overpayment : 0);
-    }, 0);
-  }
-
-  let companyDisplayName = company?.name || 'Company Name';
-  if (tradingName?.name) {
-    companyDisplayName = `${company?.name || 'Company'} trading as ${tradingName.name}`;
-  } else if (company?.trading_name) {
-    companyDisplayName = `${company.name} trading as ${company.trading_name}`;
-  }
-
-  // Use trading name ABN if available, otherwise fall back to company ABN
-  const displayAbn = tradingName?.abn || company?.abn || null;
+  const clientCredit = queryOne<{ credit: number }>(
+    `SELECT coalesce(sum(max(0, amount_paid - total)), 0) AS credit FROM invoices
+     WHERE client_id = ? AND id <> ? AND status = 'paid'`,
+    [invoice.client_id, invoiceId]
+  ).data?.credit ?? 0;
 
   return {
     invoice,
     client,
     job,
-    tradingName,
     lines,
     company,
     taxDisplayName,
     clientCredit,
-    companyDisplayName,
-    displayAbn,
+    ...issuer,
   };
 }
 
@@ -138,7 +117,7 @@ function ensureSpace(doc: PDFKit.PDFDocument, needed: number): void {
 
 /** Draw one invoice into the given document at the current page. */
 export function renderInvoice(doc: PDFKit.PDFDocument, data: InvoiceData): void {
-  const { invoice, client, tradingName, lines, company, taxDisplayName, clientCredit, companyDisplayName, displayAbn } = data;
+  const { invoice, client, lines, company, taxDisplayName, clientCredit, companyDisplayName, displayAbn, paymentDetails } = data;
   const formatCurrency = makeCurrencyFormatter(company);
   const localeForDates = /^[a-z]{2}(-[A-Z]{2})?$/.test(company?.currency_locale || '')
     ? company.currency_locale
@@ -273,14 +252,16 @@ export function renderInvoice(doc: PDFKit.PDFDocument, data: InvoiceData): void 
   const totalsLabelWidth = totalsWidth * 0.55;
   const totalsValueWidth = totalsWidth * 0.45;
 
-  const balanceDue = Math.max(0, (invoice.total || 0) - (invoice.amount_paid || 0) - clientCredit);
+  const balanceDue = ['void', 'written_off'].includes(invoice.status)
+    ? 0
+    : Math.max(0, (invoice.total || 0) - (invoice.amount_paid || 0));
   const totalsRows: Array<{ label: string; value: string; bold?: boolean; ruleAbove?: boolean; color?: string }> = [
     { label: 'Subtotal', value: formatCurrency(invoice.subtotal) },
     { label: taxDisplayName, value: formatCurrency(invoice.tax_total) },
     { label: 'Total', value: formatCurrency(invoice.total), bold: true, ruleAbove: true },
   ];
   if (clientCredit > 0) {
-    totalsRows.push({ label: 'Account Credit', value: `-${formatCurrency(clientCredit)}`, color: '#28a745' });
+    totalsRows.push({ label: 'Available Account Credit', value: formatCurrency(clientCredit), color: '#28a745' });
   }
   if ((invoice.amount_paid || 0) > 0) {
     totalsRows.push({ label: 'Amount Paid', value: formatCurrency(invoice.amount_paid) });
@@ -304,24 +285,6 @@ export function renderInvoice(doc: PDFKit.PDFDocument, data: InvoiceData): void 
   // -------------------------------------------------------------------------
   // Payment details (from trading name, if any)
   // -------------------------------------------------------------------------
-  const paymentLines: string[] = [];
-  if (tradingName) {
-    if (tradingName.bank_name || tradingName.bank_bsb || tradingName.bank_account_number) {
-      paymentLines.push('Bank Transfer:');
-      if (tradingName.bank_name) paymentLines.push(`  Bank: ${tradingName.bank_name}`);
-      if (tradingName.bank_account_name) paymentLines.push(`  Account Name: ${tradingName.bank_account_name}`);
-      if (tradingName.bank_bsb) paymentLines.push(`  BSB: ${tradingName.bank_bsb}`);
-      if (tradingName.bank_account_number) paymentLines.push(`  Account: ${tradingName.bank_account_number}`);
-    }
-    if (tradingName.paypal_email) {
-      paymentLines.push(`PayPal: ${tradingName.paypal_email}`);
-    }
-    if (tradingName.other_payment_details) {
-      paymentLines.push('Other:');
-      paymentLines.push(String(tradingName.other_payment_details));
-    }
-  }
-
   const drawSection = (label: string, body: string) => {
     doc.font(FONT).fontSize(9);
     const bodyHeight = doc.heightOfString(body, { width: contentWidth });
@@ -333,8 +296,8 @@ export function renderInvoice(doc: PDFKit.PDFDocument, data: InvoiceData): void 
     doc.text(body, MARGIN, doc.y + 3, { width: contentWidth });
   };
 
-  if (paymentLines.length > 0) {
-    drawSection('Payment Details', paymentLines.join('\n'));
+  if (paymentDetails) {
+    drawSection('Payment Details', paymentDetails);
   }
   if (invoice.notes) {
     drawSection('Notes', String(invoice.notes));

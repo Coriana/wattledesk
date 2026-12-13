@@ -1,20 +1,15 @@
-import { useState, useEffect } from 'react';
+import { downloadCsv } from '@/lib/csv';
+import { useCallback, useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { supabase } from '@/integrations/supabase/client';
-import { format, startOfMonth, endOfMonth } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
 import { Link } from 'react-router-dom';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
-import { Download } from 'lucide-react';
-import { useBranding } from '@/contexts/BrandingContext';
-import { downloadCsv } from '@/lib/csv';
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
 
 interface JobTime {
   job_id: string;
@@ -28,20 +23,21 @@ interface JobTime {
   billable_value: number;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export default function TimeByJobReport() {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<JobTime[]>([]);
-  const [startDate, setStartDate] = useState(format(startOfMonth(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(endOfMonth(new Date()), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const { formatCurrency } = useBranding();
 
-  const fetchReport = async () => {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
     
     // Fetch timesheets with job and profile relations (flat, no nested)
     const { data: timesheets, error } = await supabase
       .from('timesheets')
-      .select('id, hours, is_billable, rate_override, job_id, user_id, jobs(id, job_number, name, hourly_rate, client_id), profiles(hourly_rate)')
+      .select('id, hours, is_billable, rate_override, job_id, user_id, jobs(id, job_number, name, hourly_rate, client_id)')
       .gte('date', startDate)
       .lte('date', endDate);
 
@@ -52,7 +48,7 @@ export default function TimeByJobReport() {
     }
 
     // Get unique client IDs from jobs and fetch clients separately
-    const clientIds = [...new Set(timesheets?.map(ts => (ts.jobs as any)?.client_id).filter(Boolean) || [])];
+    const clientIds = [...new Set(timesheets?.map(ts => ts.jobs?.client_id).filter(Boolean) || [])];
     let clientMap: Record<string, string> = {};
     
     if (clientIds.length > 0) {
@@ -70,7 +66,7 @@ export default function TimeByJobReport() {
     const jobMap = new Map<string, JobTime>();
 
     timesheets?.forEach(ts => {
-      const job = ts.jobs as any;
+      const job = ts.jobs;
       if (!job) return;
       
       const jobId = job.id;
@@ -95,7 +91,7 @@ export default function TimeByJobReport() {
       
       if (ts.is_billable) {
         entry.billable_hours += hours;
-        const rate = ts.rate_override || job.hourly_rate || (ts.profiles as any)?.hourly_rate || 0;
+        const rate = ts.rate_override ?? job.hourly_rate ?? 0;
         entry.billable_value += hours * Number(rate);
       } else {
         entry.non_billable_hours += hours;
@@ -105,11 +101,11 @@ export default function TimeByJobReport() {
     const sorted = Array.from(jobMap.values()).sort((a, b) => b.total_hours - a.total_hours);
     setData(sorted);
     setLoading(false);
-  };
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const totals = {
     billable: data.reduce((s, j) => s + j.billable_hours, 0),
@@ -123,6 +119,8 @@ export default function TimeByJobReport() {
     billable: j.billable_hours,
     nonBillable: j.non_billable_hours,
   }));
+
+  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
 
   function handleExportCsv() {
     const headers = ['Job Number', 'Job Name', 'Client', 'Billable Hrs', 'Non-Billable Hrs', 'Total Hrs', 'Billable Value', 'Utilization'];
@@ -153,10 +151,9 @@ export default function TimeByJobReport() {
     downloadCsv(`time-by-job-${startDate}-to-${endDate}.csv`, headers, rows);
   }
 
-  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
-
   return (
     <div className="space-y-6">
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
       <Card>
         <CardHeader>
           <CardTitle>Date Range</CardTitle>
@@ -164,18 +161,14 @@ export default function TimeByJobReport() {
         <CardContent>
           <div className="flex gap-4 items-end flex-wrap">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start" type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end" type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
             </div>
             <Button onClick={fetchReport}>Generate Report</Button>
-            <Button variant="outline" onClick={handleExportCsv} disabled={data.length === 0}>
-              <Download className="h-4 w-4 mr-2" />
-              Export CSV
-            </Button>
           </div>
         </CardContent>
       </Card>
@@ -227,12 +220,7 @@ export default function TimeByJobReport() {
                   <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                   <XAxis dataKey="name" tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
                   <YAxis tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
-                  <Tooltip
-                    cursor={{ fill: 'hsl(var(--muted))' }}
-                    contentStyle={{ backgroundColor: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: '0.5rem' }}
-                    labelStyle={{ color: 'hsl(var(--popover-foreground))' }}
-                    itemStyle={{ color: 'hsl(var(--popover-foreground))' }}
-                  />
+                  <Tooltip cursor={{ fill: 'hsl(var(--muted))' }} contentStyle={{ backgroundColor: 'hsl(var(--popover))', borderColor: 'hsl(var(--border))' }} labelStyle={{ color: 'hsl(var(--popover-foreground))' }} itemStyle={{ color: 'hsl(var(--popover-foreground))' }} />
                   <Legend formatter={(value) => <span className="text-foreground">{value}</span>} />
                   <Bar dataKey="billable" name="Billable" fill="hsl(var(--primary))" stackId="a" />
                   <Bar dataKey="nonBillable" name="Non-Billable" fill="hsl(var(--muted-foreground))" stackId="a" />

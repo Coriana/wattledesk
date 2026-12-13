@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
+import Markdown from 'react-markdown';
+import { useRecordMode } from '@/hooks/useWorkspace';
+import { RecordOverview } from '@/components/shared/RecordOverview';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -79,6 +82,7 @@ export default function KBArticleDetail() {
     view_count: 0,
   });
 
+  const mode = useRecordMode('kb',article.title);
   useEffect(() => {
     if (!isNew && id) {
       fetchArticle();
@@ -103,16 +107,13 @@ export default function KBArticleDetail() {
         content: data.content,
         summary: data.summary || '',
         category: data.category || '',
-        tags: data.tags || [],
+        tags: Array.isArray(data.tags) ? data.tags : [],
         status: data.status,
         view_count: data.view_count || 0,
       });
 
       // Increment view count
-      await supabase
-        .from('kb_articles')
-        .update({ view_count: (data.view_count || 0) + 1 })
-        .eq('id', id);
+      await supabase.functions.invoke('workspace/article-view',{body:{id}});
     }
     setLoading(false);
   }
@@ -219,6 +220,7 @@ export default function KBArticleDetail() {
         });
 
         toast({ title: 'Success', description: 'Article saved' });
+        mode.done();
       }
     }
     setSaving(false);
@@ -277,9 +279,13 @@ export default function KBArticleDetail() {
   }
 
   async function handleDeleteAttachment(attachment: KBAttachment) {
-    const fileName = attachment.file_url.split('/').pop();
+    const fileName = attachment.file_url.split('/kb-files/')[1];
     if (fileName) {
-      await supabase.storage.from('kb-files').remove([`${id}/${fileName}`]);
+      const result = await supabase.storage.from('kb-files').remove([decodeURIComponent(fileName)]);
+      if (result.error) {
+        toast({title:'Could not remove attachment',description:result.error.message,variant:'destructive'});
+        return;
+      }
     }
 
     const { error } = await supabase.from('kb_attachments').delete().eq('id', attachment.id);
@@ -313,7 +319,7 @@ export default function KBArticleDetail() {
   function getStatusBadge(status: string) {
     switch (status) {
       case 'published':
-        return <Badge className="bg-green-500/10 text-green-600 dark:text-green-400">Published</Badge>;
+        return <Badge className="bg-green-500/10 text-green-600">Published</Badge>;
       case 'draft':
         return <Badge variant="secondary">Draft</Badge>;
       case 'archived':
@@ -324,12 +330,30 @@ export default function KBArticleDetail() {
   }
 
   if (loading) return <div className="p-8">Loading...</div>;
+  if (mode.overview) return <RecordOverview label="Knowledge base" title={article.title} status={article.status} back={mode.back} edit={mode.writable?mode.edit:null}>
+    <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
+      <article className="panel p-6">
+        {article.summary && <p className="mb-6 border-b pb-5 text-base text-muted-foreground">{article.summary}</p>}
+        <div className="space-y-4 break-words leading-7 [&_a]:text-primary [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:pl-4 [&_code]:bg-muted [&_h1]:text-xl [&_h2]:text-lg [&_h2]:font-semibold [&_h3]:font-semibold [&_ol]:list-inside [&_ol]:list-decimal [&_pre]:overflow-auto [&_pre]:rounded-lg [&_pre]:bg-muted [&_pre]:p-4 [&_ul]:list-inside [&_ul]:list-disc">
+          <Markdown>{article.content}</Markdown>
+        </div>
+      </article>
+      <aside className="panel space-y-3 p-5">
+        <h2 className="section-title">{article.category || 'General'}</h2>
+        <div className="flex flex-wrap gap-2">{article.tags.map(t=><Badge key={t} variant="secondary">{t}</Badge>)}</div>
+        <h2 className="section-title border-t pt-4">Attachments ({attachments.length})</h2>
+        {attachments.map(a=><a key={a.id} href={a.file_url} target="_blank" rel="noreferrer" className="quiet-link block break-all">{a.file_name} ↗</a>)}
+        <h2 className="section-title border-t pt-4">Linked issues ({linkedIssues.length})</h2>
+        {linkedIssues.map(i=><Link key={i.id} className="quiet-link block" to={`/issues/${i.issue_id}`}>{i.issue_title}</Link>)}
+      </aside>
+    </div>
+  </RecordOverview>;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" size="icon" asChild>
-          <Link to="/knowledge-base">
+          <Link aria-label="Cancel" to={isNew?mode.back:`/knowledge-base/${id}`} onClick={()=>!isNew && fetchArticle()}>
             <ArrowLeft className="h-4 w-4" />
           </Link>
         </Button>
@@ -426,9 +450,9 @@ export default function KBArticleDetail() {
                       >
                         <div className="flex items-center gap-3">
                           {attachment.file_type.startsWith('image/') ? (
-                            <Image className="h-8 w-8 text-blue-500 dark:text-blue-400" />
+                            <Image className="h-8 w-8 text-blue-500" />
                           ) : (
-                            <FileText className="h-8 w-8 text-red-500 dark:text-red-400" />
+                            <FileText className="h-8 w-8 text-red-500" />
                           )}
                           <div>
                             <a
@@ -488,10 +512,10 @@ export default function KBArticleDetail() {
                       </div>
                       <div className="flex items-center gap-2">
                         {li.helped_resolve === true && (
-                          <CheckCircle className="h-4 w-4 text-green-500 dark:text-green-400" />
+                          <CheckCircle className="h-4 w-4 text-green-500" />
                         )}
                         {li.helped_resolve === false && (
-                          <XCircle className="h-4 w-4 text-red-500 dark:text-red-400" />
+                          <XCircle className="h-4 w-4 text-red-500" />
                         )}
                         <span className="text-xs text-muted-foreground">
                           {format(new Date(li.applied_at), 'MMM d')}
@@ -517,7 +541,7 @@ export default function KBArticleDetail() {
                   value={article.status}
                   onValueChange={(v) => setArticle({ ...article, status: v })}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger aria-label="Status">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -533,7 +557,7 @@ export default function KBArticleDetail() {
                   value={article.category || '__none__'}
                   onValueChange={(v) => setArticle({ ...article, category: v === '__none__' ? '' : v })}
                 >
-                  <SelectTrigger>
+                  <SelectTrigger aria-label="Category">
                     <SelectValue placeholder="Select category" />
                   </SelectTrigger>
                   <SelectContent>

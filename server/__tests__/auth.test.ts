@@ -1,18 +1,28 @@
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-secret-key';
 
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, login, SEEDED_ADMIN_EMAIL, SEEDED_ADMIN_PASSWORD } from './helpers.js';
 
 let app: Express;
+let firstRunBeforeSetup: { firstRun: boolean; email: string };
 
 beforeAll(async () => {
-  app = await createTestApp();
+  app = await createTestApp({ setupOwner: false });
+  const firstRun = await request(app).post('/api/auth/first-run').send({}).expect(200);
+  firstRunBeforeSetup = firstRun.body;
+  await login(app);
 });
 
 describe('auth', () => {
+  it('reports first-run only before the initial owner sets a password', async () => {
+    expect(firstRunBeforeSetup).toEqual({ firstRun: true, email: SEEDED_ADMIN_EMAIL });
+    const res = await request(app).post('/api/auth/first-run').send({}).expect(200);
+    expect(res.body).toEqual({ firstRun: false });
+  });
+
   it('logs in the seeded admin with the correct password', async () => {
     const res = await request(app)
       .post('/api/auth/login')
@@ -174,5 +184,39 @@ describe('auth', () => {
       .send({ token: inviteToken, password: 'another-password-2' });
 
     expect(reuseRes.status).toBe(400);
+  });
+
+  it('issues and replaces a shareable invitation without SMTP, then starts a file session on acceptance', async () => {
+    vi.stubEnv('SMTP_HOST', '');
+    try {
+      const token = await login(app);
+      const issueInvite = () => request(app)
+        .post('/api/auth/invite')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ email: 'offline@example.com', role_id: 'role-staff' })
+        .expect(200);
+
+      const first = await issueInvite();
+      expect(first.body.emailed).toBe(false);
+      expect(first.body.invite_token).toBeTruthy();
+      const replacement = await issueInvite();
+      expect(replacement.body.user.id).toBe(first.body.user.id);
+      expect(replacement.body.invite_token).not.toBe(first.body.invite_token);
+
+      await request(app)
+        .post('/api/auth/accept-invite')
+        .send({ token: first.body.invite_token, password: 'chosen-password-1' })
+        .expect(400);
+      const accepted = await request(app)
+        .post('/api/auth/accept-invite')
+        .send({ token: replacement.body.invite_token, password: 'chosen-password-1' })
+        .expect(200);
+      expect(accepted.body.token).toBeTruthy();
+      expect(accepted.headers['set-cookie']).toEqual(
+        expect.arrayContaining([expect.stringContaining('Path=/api/storage')]),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

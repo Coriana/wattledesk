@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, login } from './helpers.js';
+import { saveDraft } from './billingFixtures.js';
 import type { allocateInvoiceNumber as AllocateInvoiceNumberFn } from '../utils/numbering.js';
 import type { queryOne as QueryOneFn } from '../db/database.js';
 
@@ -62,17 +63,15 @@ describe('invoice/job numbering', () => {
   it('does not reuse an invoice number after the invoice using it is deleted', async () => {
     const numA = allocateInvoiceNumber();
 
-    const createRes = await request(app)
-      .post('/api/invoices')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ invoice_number: numA, client_id: clientId, due_date: '2026-08-01' });
-    expect(createRes.status).toBe(201);
+    const createRes = await saveDraft(app, adminToken, { invoice_number: numA, client_id: clientId }).expect(200);
     const invoiceId = createRes.body.id;
 
     const deleteRes = await request(app)
-      .delete(`/api/invoices/${invoiceId}`)
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(deleteRes.status).toBe(204);
+      .post('/api/functions/workspace/invoice-status')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ id: invoiceId, action: 'delete' });
+    expect(deleteRes.status).toBe(200);
+    expect(queryOne('SELECT id FROM invoices WHERE id = ?', [invoiceId]).data).toBeNull();
 
     // With the old COUNT(*)-based scheme, deleting the only invoice would drop
     // COUNT(*) back down and the "next" number would collide with numA. The
@@ -166,16 +165,9 @@ describe('invoice/job numbering', () => {
   it('rejects inserting two invoices with the same explicit invoice_number (UNIQUE backstop)', async () => {
     const dupNumber = 'DUP-TEST-0001';
 
-    const first = await request(app)
-      .post('/api/invoices')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ invoice_number: dupNumber, client_id: clientId, due_date: '2026-08-01' });
-    expect(first.status).toBe(201);
-
-    const second = await request(app)
-      .post('/api/invoices')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({ invoice_number: dupNumber, client_id: clientId, due_date: '2026-08-01' });
+    const draft = { invoice_number: dupNumber, client_id: clientId };
+    await saveDraft(app, adminToken, draft).expect(200);
+    const second = await saveDraft(app, adminToken, draft);
 
     expect(second.status).toBeGreaterThanOrEqual(400);
     expect(second.body.error).toBeTruthy();

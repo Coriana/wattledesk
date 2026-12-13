@@ -1,11 +1,14 @@
 import { Router, Response } from 'express';
-import { queryOne } from '../db/database.js';
+import { z } from 'zod';
+import { getDatabase, queryOne } from '../db/database.js';
 import { authMiddleware, AuthRequest, requirePermission } from '../middleware/auth.js';
+import { logActivity } from '../utils/activityLogger.js';
 import { sendInvoiceEmail, sendInviteEmail, escapeHtml } from '../utils/email.js';
-import { makeCurrencyFormatter } from '../utils/invoicePdf.js';
+import { gatherInvoiceData, makeCurrencyFormatter, type InvoiceData } from '../utils/invoicePdf.js';
 import { formatDisplayDate } from '../utils/dates.js';
 
 const router = Router();
+const emailAddress = z.string().trim().email();
 
 /** Outcome of attempting to email a single invoice. */
 interface InvoiceSendOutcome {
@@ -16,68 +19,15 @@ interface InvoiceSendOutcome {
   reason?: string;
 }
 
-/**
- * Build and send the email for one invoice. The recipient defaults to the
- * invoice's client email (contact_email, falling back to email); pass
- * `recipientEmailOverride` to send elsewhere. Never throws — every failure
- * path returns an outcome with a human-readable `reason`, so callers
- * (single send and bulk send) can report uniformly.
- */
-async function sendInvoiceById(
-  invoiceId: string,
-  recipientEmailOverride?: string,
-): Promise<InvoiceSendOutcome> {
-  const invoiceResult = queryOne<any>('SELECT * FROM invoices WHERE id = ?', [invoiceId]);
-  if (invoiceResult.error || !invoiceResult.data) {
-    return { ok: false, invoiceNumber: invoiceId, reason: 'invoice not found' };
-  }
+function renderInvoiceEmail(data: InvoiceData): string {
+  const { invoice, client, lines, company, companyDisplayName, displayAbn, taxDisplayName, paymentDetails } = data;
+  const formatCurrency = makeCurrencyFormatter(company);
+  const dateLocale = /^[a-z]{2}(-[A-Z]{2})?$/.test(company?.currency_locale || '')
+    ? company.currency_locale
+    : 'en-AU';
+  const formatDate = (date: string) => date ? formatDisplayDate(date, dateLocale) : '—';
 
-  const invoice = invoiceResult.data;
-  const client = invoice.client_id
-    ? queryOne<any>('SELECT * FROM clients WHERE id = ?', [invoice.client_id]).data
-    : null;
-
-  const recipientEmail = recipientEmailOverride || client?.contact_email || client?.email;
-  if (!recipientEmail) {
-    return { ok: false, invoiceNumber: invoice.invoice_number, reason: 'no client email' };
-  }
-
-  const job = invoice.job_id
-      ? queryOne<any>('SELECT * FROM jobs WHERE id = ?', [invoice.job_id]).data
-      : null;
-    const tradingName = job?.trading_name_id
-      ? queryOne<any>('SELECT * FROM trading_names WHERE id = ?', [job.trading_name_id]).data
-      : null;
-
-    const lines = queryOne<any>(
-      'SELECT * FROM invoice_lines WHERE invoice_id = ? ORDER BY sort_order',
-      [invoiceId]
-    ).data || [];
-    const company = queryOne<any>('SELECT * FROM company_settings LIMIT 1').data || {};
-
-    // Get the default tax name from tax_rates or use "GST" as fallback
-    const linesArray = Array.isArray(lines) ? lines : [lines];
-    const defaultTaxRate = company?.default_tax_rate_id
-      ? queryOne<any>('SELECT name FROM tax_rates WHERE id = ?', [company.default_tax_rate_id]).data
-      : null;
-    const taxDisplayName = linesArray[0]?.tax_name || defaultTaxRate?.name || 'GST';
-
-    let companyDisplayName = company?.name || 'Company Name';
-    if (tradingName?.name) {
-      companyDisplayName = `${company?.name || 'Company'} trading as ${tradingName.name}`;
-    } else if (company?.trading_name) {
-      companyDisplayName = `${company.name} trading as ${company.trading_name}`;
-    }
-
-    const formatCurrency = makeCurrencyFormatter(company);
-
-    const dateLocale = /^[a-z]{2}(-[A-Z]{2})?$/.test(company?.currency_locale || '')
-      ? company.currency_locale
-      : 'en-AU';
-    const formatDate = (date: string) => formatDisplayDate(date, dateLocale);
-
-    // Generate invoice HTML
-    const invoiceHtml = `
+  return `
 <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1a1a1a; font-size: 14px; line-height: 1.5; padding: 20px; max-width: 800px; margin: 0 auto;">
   <div style="display: flex; justify-content: space-between; margin-bottom: 40px;">
     <div>
@@ -86,7 +36,7 @@ async function sendInvoiceById(
         ${escapeHtml(company?.address || '')}<br>
         ${company?.email ? `Email: ${escapeHtml(company.email)}` : ''}<br>
         ${company?.phone ? `Phone: ${escapeHtml(company.phone)}` : ''}<br>
-        ${company?.abn ? `ABN: ${escapeHtml(company.abn)}` : ''}
+        ${displayAbn ? `ABN: ${escapeHtml(displayAbn)}` : ''}
       </div>
     </div>
     <div style="text-align: right;">
@@ -122,21 +72,15 @@ async function sendInvoiceById(
       </tr>
     </thead>
     <tbody>
-      ${Array.isArray(lines)
-        ? lines
-            .map(
-              (line: any) => `
+      ${lines.map(line => `
         <tr>
           <td style="padding: 12px; border-bottom: 1px solid #eee;">${escapeHtml(line.description)}</td>
           <td style="padding: 12px; border-bottom: 1px solid #eee;">${escapeHtml(line.quantity)}</td>
           <td style="padding: 12px; border-bottom: 1px solid #eee;">${formatCurrency(line.unit_price)}</td>
-          <td style="padding: 12px; border-bottom: 1px solid #eee;">${line.tax_rate || 0}%</td>
+          <td style="padding: 12px; border-bottom: 1px solid #eee;">${escapeHtml(line.tax_rate ?? 0)}%</td>
           <td style="text-align: right; padding: 12px; border-bottom: 1px solid #eee;">${formatCurrency(line.line_total)}</td>
         </tr>
-      `
-            )
-            .join('')
-        : ''}
+      `).join('')}
     </tbody>
   </table>
 
@@ -171,9 +115,14 @@ async function sendInvoiceById(
     </div>
   </div>
 
-  ${
-    invoice.notes
-      ? `
+  ${paymentDetails ? `
+  <div style="margin-top: 20px;">
+    <strong>Payment details</strong><br>
+    ${escapeHtml(paymentDetails).replace(/\r?\n/g, '<br>')}
+  </div>
+  ` : ''}
+  ${invoice.terms ? `<p style="white-space: pre-line;">${escapeHtml(invoice.terms)}</p>` : ''}
+  ${invoice.notes ? `
   <div style="margin-top: 40px; padding: 20px; background: #f8f9fa; border-radius: 8px;">
     <div style="font-size: 12px; color: #666; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px;">Notes</div>
     <div style="white-space: pre-line;">${escapeHtml(invoice.notes)}</div>
@@ -182,89 +131,145 @@ async function sendInvoiceById(
       : ''
   }
 </div>
-    `;
+  `;
+}
 
-  // Send email
-  const result = await sendInvoiceEmail(
-    recipientEmail,
-    invoice.invoice_number,
-    invoiceHtml,
-    companyDisplayName
-  );
+async function sendInvoiceById(
+  invoiceId: string,
+  userId: string,
+  options: { recipientEmail?: string; message?: string; reminder?: boolean } = {},
+): Promise<InvoiceSendOutcome> {
+  let invoiceNumber = invoiceId;
+  let recipientEmail: string;
+  try {
+    const data = gatherInvoiceData(invoiceId);
+    if (!data) return { ok: false, invoiceNumber, reason: 'invoice not found' };
 
-  if (!result.success) {
-    return { ok: false, invoiceNumber: invoice.invoice_number, reason: result.error || 'failed to send' };
+    invoiceNumber = data.invoice.invoice_number;
+    if (['void', 'written_off'].includes(data.invoice.status)) {
+      return { ok: false, invoiceNumber, reason: 'invoice is closed' };
+    }
+    const address = options.recipientEmail ?? data.client?.contact_email?.trim();
+    if (!address) return { ok: false, invoiceNumber, reason: 'no client email' };
+    const recipient = emailAddress.safeParse(address);
+    if (!recipient.success) return { ok: false, invoiceNumber, reason: 'invalid client email' };
+    recipientEmail = recipient.data;
+
+    const result = await sendInvoiceEmail(
+      recipientEmail, invoiceNumber, renderInvoiceEmail(data), data.companyDisplayName, options.message, options.reminder,
+    );
+    if (!result.success) {
+      return { ok: false, invoiceNumber, reason: result.error || 'failed to send' };
+    }
+  } catch (error) {
+    console.error('Failed to email invoice:', error);
+    return { ok: false, invoiceNumber, reason: 'failed to send' };
   }
 
-  return { ok: true, invoiceNumber: invoice.invoice_number, recipientEmail };
+  // Read the latest status after SMTP returns so a concurrent payment or
+  // closing action is never overwritten by the draft-to-sent transition.
+  try {
+    const db = getDatabase();
+    const recordDelivery = db.transaction(() => {
+      const before = db.prepare('SELECT * FROM invoices WHERE id = ?').get(invoiceId) as InvoiceData['invoice'];
+      if (!before) return;
+      let after = before;
+      if (before.status === 'draft') {
+        after = db.prepare(`
+          UPDATE invoices SET status = 'sent', updated_at = datetime('now') WHERE id = ? RETURNING *
+        `).get(invoiceId);
+      }
+      logActivity({
+        table: 'invoices', action: 'updated', entityId: invoiceId, entityName: invoiceNumber, userId,
+        oldValues: before, newValues: { ...after, emailed_to: recipientEmail, reminder: options.reminder ?? false },
+      });
+    });
+    recordDelivery.immediate();
+  } catch (error) {
+    // SMTP has already accepted the email. Reporting it as unsent could cause a duplicate.
+    console.error(`Email delivered for invoice ${invoiceNumber} but status or activity could not be saved:`, error);
+  }
+
+  return { ok: true, invoiceNumber, recipientEmail };
 }
 
 // Send a single invoice via email (recipient supplied by the caller).
-router.post('/send-invoice', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireRead = requirePermission('invoices', 'read');
-  await requireRead(req, res, async () => {
-    const { invoiceId, recipientEmail } = req.body;
+router.post('/send-invoice', authMiddleware, requirePermission('invoices', 'write'), async (req: AuthRequest, res: Response) => {
+  const { invoiceId, recipientEmail, message, reminder } = req.body ?? {};
 
-    if (!invoiceId) {
-      res.status(400).json({ error: 'Invoice ID is required' });
-      return;
-    }
+  if (typeof invoiceId !== 'string' || !invoiceId) {
+    res.status(400).json({ error: 'Invoice ID is required' });
+    return;
+  }
 
-    if (!recipientEmail) {
-      res.status(400).json({ error: 'Recipient email is required' });
-      return;
-    }
+  if (!recipientEmail) {
+    res.status(400).json({ error: 'Recipient email is required' });
+    return;
+  }
 
-    const outcome = await sendInvoiceById(invoiceId, recipientEmail);
-    if (outcome.ok) {
-      res.json({ success: true, message: `Invoice sent to ${outcome.recipientEmail}` });
-      return;
-    }
-    if (outcome.reason === 'invoice not found') {
-      res.status(404).json({ error: 'Invoice not found' });
-      return;
-    }
-    res.status(500).json({ error: outcome.reason || 'Failed to send email' });
-  });
+  const recipient = emailAddress.safeParse(recipientEmail);
+  if (!recipient.success || (message !== undefined && typeof message !== 'string') ||
+    (reminder !== undefined && typeof reminder !== 'boolean')) {
+    res.status(400).json({ error: 'Enter a valid recipient, message and reminder option' });
+    return;
+  }
+  const outcome = await sendInvoiceById(invoiceId, req.user!.id, { recipientEmail: recipient.data, message, reminder });
+  if (outcome.ok) {
+    res.json({ success: true, message: `Invoice sent to ${outcome.recipientEmail}` });
+    return;
+  }
+  if (outcome.reason === 'invoice not found') {
+    res.status(404).json({ error: 'Invoice not found' });
+    return;
+  }
+  if (outcome.reason === 'invoice is closed') {
+    res.status(409).json({ error: 'This invoice is closed.' });
+    return;
+  }
+  res.status(500).json({ error: outcome.reason || 'Failed to send email' });
 });
 
 // Send many invoices in one request; the server loops so the client makes a
 // single round-trip and SMTP pacing stays server-side. Recipients are
 // resolved per invoice from its client. Always 200 with a per-invoice summary.
-router.post('/send-invoices', authMiddleware, async (req: AuthRequest, res: Response) => {
-  const requireRead = requirePermission('invoices', 'read');
-  await requireRead(req, res, async () => {
-    const { invoiceIds } = req.body;
-    if (
-      !Array.isArray(invoiceIds) ||
-      invoiceIds.length === 0 ||
-      invoiceIds.length > 100 ||
-      !invoiceIds.every((id) => typeof id === 'string')
-    ) {
-      res.status(400).json({ error: 'invoiceIds must be a non-empty array of at most 100 invoice ids' });
-      return;
-    }
+router.post('/send-invoices', authMiddleware, requirePermission('invoices', 'write'), async (req: AuthRequest, res: Response) => {
+  const { invoiceIds } = req.body ?? {};
+  if (
+    !Array.isArray(invoiceIds) ||
+    invoiceIds.length === 0 ||
+    invoiceIds.length > 100 ||
+    !invoiceIds.every((id) => typeof id === 'string' && id.length > 0)
+  ) {
+    res.status(400).json({ error: 'invoiceIds must be a non-empty array of at most 100 invoice ids' });
+    return;
+  }
 
-    let sent = 0;
-    const failures: { invoiceNumber: string; reason: string }[] = [];
-    for (const invoiceId of invoiceIds) {
-      const outcome = await sendInvoiceById(invoiceId);
-      if (outcome.ok) {
-        sent += 1;
-      } else {
-        failures.push({ invoiceNumber: outcome.invoiceNumber, reason: outcome.reason || 'failed to send' });
-      }
+  let sent = 0;
+  const failures: { invoiceNumber: string; reason: string }[] = [];
+  const attempted = new Map<string, InvoiceSendOutcome>();
+  for (const invoiceId of invoiceIds) {
+    const previous = attempted.get(invoiceId);
+    if (previous) {
+      failures.push({ invoiceNumber: previous.invoiceNumber, reason: 'duplicate invoice in request' });
+      continue;
     }
+    const outcome = await sendInvoiceById(invoiceId, req.user!.id);
+    attempted.set(invoiceId, outcome);
+    if (outcome.ok) {
+      sent += 1;
+    } else {
+      failures.push({ invoiceNumber: outcome.invoiceNumber, reason: outcome.reason || 'failed to send' });
+    }
+  }
 
-    res.json({ sent, failed: failures.length, total: invoiceIds.length, failures });
-  });
+  res.json({ sent, failed: failures.length, total: invoiceIds.length, failures });
 });
 
 // Send team invite via email
 router.post('/send-invite', authMiddleware, async (req: AuthRequest, res: Response) => {
   const requireWrite = requirePermission('team', 'write');
   await requireWrite(req, res, async () => {
-    const { email, inviteUrl } = req.body;
+    const { email, inviteUrl } = req.body ?? {};
 
     if (!email) {
       res.status(400).json({ error: 'Email is required' });
@@ -272,7 +277,7 @@ router.post('/send-invite', authMiddleware, async (req: AuthRequest, res: Respon
     }
 
     const company = queryOne<any>('SELECT name FROM company_settings LIMIT 1').data;
-    const companyName = company?.name || 'Client Flow';
+    const companyName = company?.name || 'WattleDesk';
 
     // Get inviter name
     const inviterName = req.user?.full_name || req.user?.email || 'Team Admin';

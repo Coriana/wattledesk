@@ -19,6 +19,28 @@ function auth(req: request.Test) {
 }
 
 describe('clients/vendors contact_* columns stay in sync with the primary contact_affiliations row', () => {
+  it('switches the current primary with one write and keeps the other affiliations', async () => {
+    const { body: org } = await auth(request(app).post('/api/clients')).send({ name: 'Switching' }).expect(201);
+    async function add(name: string, end_date?: string) {
+      const { body: person } = await auth(request(app).post('/api/contacts')).send({ name }).expect(201);
+      const { body } = await auth(request(app).post('/api/contact_affiliations')).send({
+        client_id: org.id, contact_id: person.id, is_primary: true, start_date: '2026-01-01', end_date,
+      }).expect(201);
+      return body.id;
+    }
+    const first = await add('First');
+    const second = await add('Second');
+    const past = await add('Past', '2026-01-02');
+    const get = async (path: string) => (await auth(request(app).get(`/api/${path}`)).expect(200)).body;
+    expect((await get(`clients/${org.id}`)).contact_name).toBe('Second');
+    expect((await get(`contact_affiliations/${first}`)).is_primary).toBe(0);
+
+    await auth(request(app).patch(`/api/contact_affiliations/${first}`)).send({ is_primary: true }).expect(200);
+    expect((await get(`clients/${org.id}`)).contact_name).toBe('First');
+    expect((await get(`contact_affiliations/${second}`)).is_primary).toBe(0);
+    expect((await get(`contact_affiliations/${past}`)).is_primary).toBe(1);
+  });
+
   it('sets client.contact_name/contact_email/contact_phone when a primary affiliation is created', async () => {
     const contactRes = await auth(request(app).post('/api/contacts')).send({
       name: 'Priya Nair',

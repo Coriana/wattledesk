@@ -1,19 +1,16 @@
-import { useEffect, useState } from 'react';
+import { downloadCsv } from '@/lib/csv';
+import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { format, startOfYear } from 'date-fns';
-import { Link } from 'react-router-dom';
-import { AlertCircle, TrendingUp, TrendingDown, Download } from 'lucide-react';
+import { format } from 'date-fns';
 import { useBranding } from '@/contexts/BrandingContext';
-import { downloadCsv } from '@/lib/csv';
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
+import { useReportRange } from '@/hooks/useReportRange';
+import { Link } from 'react-router-dom';
+import { AlertCircle, TrendingUp, TrendingDown } from 'lucide-react';
 
 interface InvoiceGST {
   id: string;
@@ -35,9 +32,10 @@ interface PurchaseGST {
   total: number;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export default function GSTSummaryReport() {
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const [loading, setLoading] = useState(false);
   const [invoices, setInvoices] = useState<InvoiceGST[]>([]);
   const [purchases, setPurchases] = useState<PurchaseGST[]>([]);
@@ -48,16 +46,17 @@ export default function GSTSummaryReport() {
     salesExGST: 0,
     purchasesExGST: 0,
   });
+
   const { formatCurrency } = useBranding();
 
-  async function fetchReport() {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
 
     // Fetch invoices with GST (non-draft, non-voided)
     const { data: invoiceData } = await supabase
       .from('invoices')
       .select('id, invoice_number, issue_date, subtotal, tax_total, total, clients(name)')
-      .not('status', 'in', '("draft","voided")')
+      .in('status',['sent','overdue','partially_paid','paid','written_off'])
       .gte('issue_date', startDate)
       .lte('issue_date', endDate)
       .order('issue_date', { ascending: false });
@@ -73,7 +72,7 @@ export default function GSTSummaryReport() {
     const formattedInvoices: InvoiceGST[] = (invoiceData || []).map(inv => ({
       id: inv.id,
       invoice_number: inv.invoice_number,
-      client_name: (inv.clients as any)?.name || 'Unknown',
+      client_name: inv.clients?.name || 'Unknown',
       issue_date: inv.issue_date,
       subtotal: inv.subtotal || 0,
       tax_total: inv.tax_total || 0,
@@ -83,7 +82,7 @@ export default function GSTSummaryReport() {
     const formattedPurchases: PurchaseGST[] = (purchaseData || []).map(p => ({
       id: p.id,
       description: p.description,
-      vendor_name: (p.vendors as any)?.name || p.vendor_name || 'Unknown',
+      vendor_name: p.vendors?.name || p.vendor_name || 'Unknown',
       date: p.date,
       amount: p.amount || 0,
       tax_amount: p.tax_amount || 0,
@@ -105,11 +104,11 @@ export default function GSTSummaryReport() {
       purchasesExGST,
     });
     setLoading(false);
-  }
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   function handleExportCsv() {
     const headers = ['Section', 'Reference', 'Party', 'Date', 'Ex GST', 'GST', 'Total'];
@@ -134,6 +133,7 @@ export default function GSTSummaryReport() {
 
   return (
     <div className="space-y-6">
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
       <Card>
         <CardHeader>
           <CardTitle>BAS Period</CardTitle>
@@ -141,16 +141,16 @@ export default function GSTSummaryReport() {
         <CardContent>
           <div className="flex gap-4 items-end">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start"
                 type="date"
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
               />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end"
                 type="date"
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
@@ -158,10 +158,6 @@ export default function GSTSummaryReport() {
             </div>
             <Button onClick={fetchReport} disabled={loading}>
               {loading ? 'Loading...' : 'Run Report'}
-            </Button>
-            <Button variant="outline" onClick={handleExportCsv} disabled={invoices.length === 0 && purchases.length === 0}>
-              <Download className="h-4 w-4 mr-2" />
-              Export CSV
             </Button>
           </div>
         </CardContent>
@@ -193,7 +189,7 @@ export default function GSTSummaryReport() {
             <p className="text-xs text-muted-foreground">on purchases of {formatCurrency(totals.purchasesExGST)}</p>
           </CardContent>
         </Card>
-        <Card className={totals.netGST >= 0 ? 'border-orange-200 dark:border-orange-800 bg-orange-50/50 dark:bg-orange-950/50' : 'border-green-200 dark:border-green-800 bg-green-50/50 dark:bg-green-950/50'}>
+        <Card className={totals.netGST >= 0 ? 'border-orange-200 bg-orange-50/50' : 'border-green-200 bg-green-50/50'}>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground flex items-center gap-2">
               <AlertCircle className="h-4 w-4" />

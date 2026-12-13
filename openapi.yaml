@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
-  title: Client Flow External API
+  title: WattleDesk External API
   version: "1.0.0"
   description: |
-    Generic, table-backed REST API for integrating external systems with Client Flow.
+    Generic, table-backed REST API for integrating external systems with WattleDesk.
 
     All endpoints live under a single `/external/{resource}` family of routes. `{resource}`
     selects one of a fixed set of tables (see the `resource` path parameter for the exact
@@ -40,6 +40,12 @@ info:
         - `kb-articles`, `kb-attachments`, `kb-article-issues` → `kb`
         - `location-contacts` → `locations`
         - `bill-import-sessions` → `purchases`
+
+    ### Write restrictions
+
+    `profiles` and `payments` are read-only. Only unpaid draft invoices may be written.
+    Bank transactions can be imported by POST; use WattleDesk for reconciliation.
+    Work entries linked to purchases or non-void invoices cannot be edited or deleted here.
 
     ### Records are free-form
 
@@ -153,6 +159,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/LockedRecord'
   /external/{resource}/{id}:
     parameters:
       - $ref: '#/components/parameters/resource'
@@ -225,6 +233,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LockedRecord'
     patch:
       operationId: patchRecord
       summary: Partially update a record by ID
@@ -240,7 +250,7 @@ paths:
             schema:
               $ref: '#/components/schemas/Record'
             examples:
-              patchInvoiceStatus:
+              patchDraftInvoice:
                 $ref: '#/components/examples/InvoicePatchRequest'
       responses:
         '200':
@@ -268,6 +278,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LockedRecord'
     delete:
       operationId: deleteRecord
       summary: Delete a record by ID
@@ -282,6 +294,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/LockedRecord'
 components:
   securitySchemes:
     bearerAuth:
@@ -357,7 +371,7 @@ components:
       description: >-
         Free-form column/value pairs matching the real columns of the underlying table.
         Field names and types vary per resource; see `server/db/schema.sql` in the
-        Client Flow repository for each table's authoritative column list.
+        WattleDesk repository for each table's authoritative column list.
       additionalProperties: true
     RecordListResponse:
       type: object
@@ -424,6 +438,12 @@ components:
               summary: User lacks write permission
               value:
                 error: 'Permission denied: no write access to this resource'
+    LockedRecord:
+      description: The invoice or work entry cannot be modified in its current state.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     NotFound:
       description: No record exists with the given ID.
       content:
@@ -519,9 +539,9 @@ components:
         tax_total: 100
         total: 1100
     InvoicePatchRequest:
-      summary: Mark an invoice as sent
+      summary: Change a draft invoice's due date
       value:
-        status: sent
+        due_date: '2026-02-08'
     InvoiceRecordResponse:
       summary: A single invoice record
       value:

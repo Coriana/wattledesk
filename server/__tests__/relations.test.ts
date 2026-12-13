@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, login } from './helpers.js';
+import { markSent, saveDraft } from './billingFixtures.js';
 
 let app: Express;
 let token: string;
@@ -24,12 +25,10 @@ describe('crud relation resolution (select=*, relation(...))', () => {
     expect(clientRes.status).toBe(201);
     const clientId = clientRes.body.id;
 
-    const invoiceRes = await auth(request(app).post('/api/invoices')).send({
+    const invoiceRes = await saveDraft(app, token, {
       invoice_number: 'REL-TEST-0001',
       client_id: clientId,
-      due_date: '2026-08-01',
-    });
-    expect(invoiceRes.status).toBe(201);
+    }).expect(200);
 
     const listRes = await auth(request(app).get('/api/invoices')).query({ select: '*, clients(name)' });
     expect(listRes.status).toBe(200);
@@ -45,27 +44,26 @@ describe('crud relation resolution (select=*, relation(...))', () => {
     expect(clientRes.status).toBe(201);
     const clientId = clientRes.body.id;
 
-    const invoiceRes = await auth(request(app).post('/api/invoices')).send({
+    const invoiceRes = await saveDraft(app, token, {
       invoice_number: 'REL-TEST-0002',
       client_id: clientId,
-      due_date: '2026-08-01',
-    });
-    expect(invoiceRes.status).toBe(201);
+    }).expect(200);
     const invoiceId = invoiceRes.body.id;
+    await markSent(app, token, invoiceId);
 
-    const paymentRes = await auth(request(app).post('/api/payments')).send({
+    await auth(request(app).post('/api/functions/workspace/receive')).send({
       invoice_id: invoiceId,
       date: '2026-07-15',
       amount: 100,
-    });
-    expect(paymentRes.status).toBe(201);
+      method: 'cash', credit: 0, reference: 'Receipt A', notes: '',
+    }).expect(200);
 
     const listRes = await auth(request(app).get('/api/payments')).query({
       select: '*, invoices(invoice_number, clients(name))',
     });
     expect(listRes.status).toBe(200);
 
-    const found = listRes.body.find((p: any) => p.id === paymentRes.body.id);
+    const found = listRes.body.find((p: any) => p.invoice_id === invoiceId);
     expect(found).toBeTruthy();
     expect(found.invoices).toBeTruthy();
     expect(found.invoices.invoice_number).toBe('REL-TEST-0002');
@@ -86,13 +84,11 @@ describe('crud relation resolution (select=*, relation(...))', () => {
     expect(jobRes.status).toBe(201);
     const jobId = jobRes.body.id;
 
-    const invoiceRes = await auth(request(app).post('/api/invoices')).send({
+    await saveDraft(app, token, {
       invoice_number: 'REL-TEST-0003',
       client_id: clientId,
       job_id: jobId,
-      due_date: '2026-08-01',
-    });
-    expect(invoiceRes.status).toBe(201);
+    }).expect(200);
 
     const listRes = await auth(request(app).get('/api/jobs')).query({
       select: '*, invoices(invoice_number, clients(name))',

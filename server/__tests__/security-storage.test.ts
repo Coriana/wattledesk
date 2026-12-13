@@ -21,7 +21,7 @@ describe('security: storage path traversal guards', () => {
     expect(res.status).not.toBe(200);
     expect([400, 404]).toContain(res.status);
     // Make sure we didn't accidentally leak the repo's package.json contents.
-    expect(res.text || '').not.toContain('vite_react_shadcn_ts');
+    expect(res.text || '').not.toContain('wattledesk');
   });
 
   it('rejects an upload whose custom path tries to escape the bucket', async () => {
@@ -37,7 +37,7 @@ describe('security: storage path traversal guards', () => {
     expect(res.status).toBe(400);
   });
 
-  it('sanity: a normal upload succeeds and the file can be fetched back', async () => {
+  it('serves private uploads to the signed-in user via bearer token or file cookie', async () => {
     const uploadRes = await request(app)
       .post('/api/storage/images')
       .set('Authorization', `Bearer ${token}`)
@@ -49,7 +49,14 @@ describe('security: storage path traversal guards', () => {
     expect(uploadRes.status).toBe(200);
     expect(uploadRes.body.url).toBeTruthy();
 
-    const fetchRes = await request(app).get(uploadRes.body.url);
-    expect(fetchRes.status).toBe(200);
+    const url = uploadRes.body.url;
+    await request(app).get(url).expect(401);
+    await request(app).get(url).set('Authorization', `Bearer ${token}`).expect(200, 'hello world');
+
+    const browser = request.agent(app);
+    await browser.get('/api/auth/session').set('Authorization', `Bearer ${token}`).expect(200);
+    await browser.get(url).expect(200, 'hello world');
+    await browser.post('/api/auth/logout').expect(200);
+    await browser.get(url).expect(401);
   });
 });

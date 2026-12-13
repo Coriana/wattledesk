@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Link, useSearchParams } from 'react-router-dom';
+import { startOfMonth, startOfQuarter, startOfYear } from 'date-fns';
+import { Bookmark, Printer, Star } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/shared/Workspace';
+import { usePreference } from '@/hooks/usePreference';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { dayKey, humanize } from '@/lib/formatting';
 import { 
   DollarSign, 
   Briefcase, 
@@ -50,7 +58,7 @@ const reports: ReportCard[] = [
   // Inventory
   { id: 'inventory-valuation', name: 'Inventory Valuation', description: 'Current stock levels and total value', icon: <Boxes className="h-5 w-5" />, category: 'inventory' },
   // Assets
-  { id: 'asset-register', name: 'Asset Register', description: 'Complete list of assets with depreciation', icon: <HardDrive className="h-5 w-5" />, category: 'assets' },
+  { id: 'asset-register', name: 'Asset Register', description: 'Asset cost, location, age and warranty coverage', icon: <HardDrive className="h-5 w-5" />, category: 'assets' },
   // Banking
   { id: 'bank-reconciliation', name: 'Bank Reconciliation', description: 'Reconciled vs unreconciled transactions and cash flow', icon: <Landmark className="h-5 w-5" />, category: 'banking' },
 ];
@@ -65,8 +73,20 @@ const categories = [
 ];
 
 export default function Reports() {
-  const [selectedReport, setSelectedReport] = useState<string | null>(null);
-
+  const [params,setParams] = useSearchParams();
+  const [query,setQuery] = useState('');
+  const [saved,setSaved] = usePreference<string[]>('reports',[]);
+  const { canRead } = usePermissions();
+  const requirements = {
+    pl:['invoices','expenses','purchases'],jobpl:['jobs','invoices','inventory','expenses'],ar:['invoices'],
+    'vendor-spend':['purchases'],'gst-summary':['invoices','purchases'],'revenue-client':['invoices','clients'],
+    'invoice-summary':['invoices'],'time-job':['jobs'],'inventory-valuation':['inventory'],'asset-register':['assets'],'bank-reconciliation':['banking'],
+  };
+  const allowed = reports.filter(r=>requirements[r.id].every(resource=>canRead(resource)));
+  const report = allowed.find(r=>r.id===params.get('report'));
+  const selectedReport = report?.id;
+  const bookmark = params.toString();
+  const ranged = !['ar','jobpl','inventory-valuation','asset-register'].includes(selectedReport);
   const renderReport = () => {
     switch (selectedReport) {
       case 'pl':
@@ -97,35 +117,39 @@ export default function Reports() {
   };
 
   if (selectedReport) {
-    const report = reports.find(r => r.id === selectedReport);
     return (
       <div className="space-y-6">
-        <div className="flex items-center gap-4">
-          <button 
-            onClick={() => setSelectedReport(null)}
-            className="text-muted-foreground hover:text-foreground transition-colors"
-          >
-            ← Back to Reports
-          </button>
-        </div>
-        <div>
-          <h1 className="text-3xl font-bold">{report?.name}</h1>
-          <p className="text-muted-foreground">{report?.description}</p>
-        </div>
-        {renderReport()}
+        <Link className="quiet-link print:hidden" to="/reports">← Reports</Link>
+        <PageHeader title={report.name} description={report.description}>
+          <Button variant="outline" onClick={()=>setSaved(saved.includes(bookmark)?saved.filter(v=>v!==bookmark):[...saved,bookmark])}><Bookmark />{saved.includes(bookmark)?'Remove bookmark':'Bookmark'}</Button>
+          <Button variant="outline" onClick={()=>window.print()}><Printer />Print</Button>
+        </PageHeader>
+        {ranged && <div className="flex flex-wrap gap-2 print:hidden">
+          {Object.entries({'Month to date':startOfMonth,'Quarter to date':startOfQuarter,'Year to date':startOfYear}).map(([name,start])=>
+            <Button key={name} variant="outline" size="sm" onClick={()=>setParams({...Object.fromEntries(params),from:dayKey(start(new Date())),to:dayKey()})}>{name}</Button>)}
+        </div>}
+        <div key={`${selectedReport}:${params.get('from')}:${params.get('to')}`} className="report-body">{renderReport()}</div>
       </div>
     );
   }
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-bold">Reports</h1>
-        <p className="text-muted-foreground">Generate financial and operational reports</p>
-      </div>
+      <PageHeader title="Reports" description="Explore financial and operational results.">
+        <Input aria-label="Search reports" placeholder="Search reports…" value={query} onChange={e=>setQuery(e.target.value)} />
+      </PageHeader>
+      {!!saved.length && <div className="flex flex-wrap gap-2">{saved.map(view=>{
+        const p = new URLSearchParams(view);
+        const r = allowed.find(i=>i.id===p.get('report'));
+        const status = p.get('status');
+        const label = [r?.name, status && humanize(status), p.get('type'), p.get('from'), p.get('to')].filter(Boolean).join(' · ');
+        return r && <Button key={view} variant="outline" className="h-auto whitespace-normal text-left" asChild>
+          <Link to={`?${view}`}><Star />{label}</Link>
+        </Button>;
+      })}</div>}
 
       {categories.map(category => {
-        const categoryReports = reports.filter(r => r.category === category.id);
+        const categoryReports = allowed.filter(r => r.category === category.id && `${r.name} ${r.description}`.toLowerCase().includes(query.toLowerCase()));
         if (categoryReports.length === 0) return null;
         
         return (
@@ -136,23 +160,10 @@ export default function Reports() {
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {categoryReports.map(report => (
-                <Card 
-                  key={report.id} 
-                  className="cursor-pointer hover:border-primary transition-colors"
-                  onClick={() => setSelectedReport(report.id)}
-                >
-                  <CardHeader className="pb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="p-2 rounded-md bg-primary/10 text-primary">
-                        {report.icon}
-                      </div>
-                      <CardTitle className="text-lg">{report.name}</CardTitle>
-                    </div>
-                  </CardHeader>
-                  <CardContent>
-                    <CardDescription>{report.description}</CardDescription>
-                  </CardContent>
-                </Card>
+                <Link className="panel flex items-start gap-3 p-5 hover:border-primary" key={report.id} to={`?report=${report.id}`}>
+                  <span className="rounded-lg bg-accent p-2 text-accent-foreground">{report.icon}</span>
+                  <div><h3 className="section-title">{report.name}</h3><p className="mt-1 text-[13px] text-muted-foreground">{report.description}</p></div>
+                </Link>
               ))}
             </div>
           </div>

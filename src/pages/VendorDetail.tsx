@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { supabase } from '@/integrations/supabase/client';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Table,
@@ -24,13 +23,16 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
-import { ArrowLeft, Plus, Edit, CreditCard, Package, Receipt, AlertTriangle, Users, Save } from 'lucide-react';
-import { useToast } from '@/hooks/use-toast';
-import { useBranding } from '@/contexts/BrandingContext';
-import { formatDisplayDate } from '@/lib/dates';
+import { ArrowLeft, Plus, Edit, CreditCard, Package, Receipt, AlertTriangle, Save } from 'lucide-react';
 import AffiliatedContacts from '@/components/AffiliatedContacts';
-import PrimaryContactSelector from '@/components/PrimaryContactSelector';
 import LocationSelector from '@/components/LocationSelector';
+import PrimaryContactSelector, { useOrganizationAffiliations } from '@/components/PrimaryContactSelector';
+import { useToast } from '@/hooks/use-toast';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { useBranding } from '@/contexts/BrandingContext';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { supabase } from '@/integrations/supabase/client';
+import { formatDisplayDate } from '@/lib/dates';
 import type { Tables } from '@/integrations/supabase/types';
 
 type Vendor = Tables<'vendors'>;
@@ -40,11 +42,21 @@ type Issue = Tables<'issues'>;
 
 export default function VendorDetail() {
   const { id } = useParams<{ id: string }>();
+  return <VendorRecord key={id} id={id} />;
+}
+
+function VendorRecord({ id }: { id: string }) {
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
   const { toast } = useToast();
   const { formatCurrency } = useBranding();
+  const { canRead, canWrite } = usePermissions();
 
   const [vendor, setVendor] = useState<Vendor | null>(null);
+  const { back } = useWorkspace(vendor?.name);
+  const { data: affiliations } = useOrganizationAffiliations('vendor', id);
+  const contactCount = affiliations?.filter(affiliation => !affiliation.end_date).length;
+  const writable = canWrite('vendors');
   const [items, setItems] = useState<Item[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
@@ -63,9 +75,9 @@ export default function VendorDetail() {
   async function fetchData() {
     const [vendorRes, itemsRes, purchasesRes, directIssuesRes] = await Promise.all([
       supabase.from('vendors').select('*').eq('id', id!).single(),
-      supabase.from('items').select('*').eq('vendor_id', id!).order('name'),
-      supabase.from('purchases').select('*').eq('vendor_id', id!).order('date', { ascending: false }),
-      supabase.from('issues').select('*, purchases(description)').eq('vendor_id', id!).order('created_at', { ascending: false }),
+      canRead('inventory') ? supabase.from('items').select('*').eq('vendor_id', id).order('name') : null,
+      canRead('purchases') ? supabase.from('purchases').select('*').eq('vendor_id', id).order('date', { ascending: false }) : null,
+      canRead('issues') ? supabase.from('issues').select('*').eq('vendor_id', id).order('created_at', { ascending: false }) : null,
     ]);
 
     if (vendorRes.error) {
@@ -76,17 +88,17 @@ export default function VendorDetail() {
 
     setVendor(vendorRes.data);
     setEditedVendor(vendorRes.data);
-    setPurchases(purchasesRes.data || []);
+    setPurchases(purchasesRes?.data || []);
     
     // Also get items from purchase allocations for this vendor
-    const directItems = itemsRes.data || [];
+    const directItems = itemsRes?.data || [];
     const directItemIds = new Set(directItems.map(i => i.id));
     
     // Fetch items linked through purchases
-    const purchaseIds = (purchasesRes.data || []).map(p => p.id);
+    const purchaseIds = (purchasesRes?.data || []).map(p => p.id);
     let allItemIds = [...directItemIds];
     
-    if (purchaseIds.length > 0) {
+    if (purchaseIds.length > 0 && canRead('inventory')) {
       const { data: allocations } = await supabase
         .from('purchase_allocations')
         .select('item_id')
@@ -113,14 +125,14 @@ export default function VendorDetail() {
     }
     
     // Combine direct issues with issues linked through purchases and items
-    let allIssues = directIssuesRes.data || [];
+    let allIssues = directIssuesRes?.data || [];
     const directIssueIds = new Set(allIssues.map(i => i.id));
     
     // Get issues linked to this vendor's purchases
-    if (purchaseIds.length > 0) {
+    if (purchaseIds.length > 0 && canRead('issues')) {
       const { data: purchaseIssues } = await supabase
         .from('issues')
-        .select('*, purchases(description)')
+        .select('*')
         .in('purchase_id', purchaseIds)
         .order('created_at', { ascending: false });
       
@@ -130,7 +142,7 @@ export default function VendorDetail() {
     }
     
     // Get issues linked to this vendor's items
-    if (allItemIds.length > 0) {
+    if (allItemIds.length > 0 && canRead('issues')) {
       const { data: itemIssueLinks } = await supabase
         .from('issue_items')
         .select('issue_id')
@@ -142,7 +154,7 @@ export default function VendorDetail() {
       if (linkedIssueIds.length > 0) {
         const { data: itemIssues } = await supabase
           .from('issues')
-          .select('*, purchases(description)')
+          .select('*')
           .in('id', linkedIssueIds)
           .order('created_at', { ascending: false });
         
@@ -213,14 +225,14 @@ export default function VendorDetail() {
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
-        <Button variant="ghost" size="icon" onClick={() => navigate('/vendors')}>
+        <Button aria-label="Back to vendors" variant="ghost" size="icon" onClick={() => navigate(back)}>
           <ArrowLeft className="h-4 w-4" />
         </Button>
         <div className="flex-1">
           <h1 className="text-3xl font-bold tracking-tight">{vendor.name}</h1>
-          <p className="text-muted-foreground">Vendor Details</p>
+          {canRead('payments') && canRead('purchases') && <Link className="quiet-link" to={`/payments?tab=sent&vendor_id=${id}`}>View supplier payments →</Link>}
         </div>
-        <div className="flex gap-2">
+        {writable && <div className="flex flex-wrap gap-2">
           <Dialog open={creditDialogOpen} onOpenChange={setCreditDialogOpen}>
             <DialogTrigger asChild>
               <Button variant="outline">
@@ -277,7 +289,7 @@ export default function VendorDetail() {
               Edit
             </Button>
           )}
-        </div>
+        </div>}
       </div>
 
       <div className="grid gap-4 md:grid-cols-4">
@@ -326,13 +338,13 @@ export default function VendorDetail() {
         </Card>
       </div>
 
-      <Tabs defaultValue="details">
+      <Tabs value={params.get('tab') || 'details'} onValueChange={tab => setParams({ tab }, { replace: true, state: { from: back } })}>
         <TabsList>
           <TabsTrigger value="details">Details</TabsTrigger>
-          <TabsTrigger value="contacts">Contacts</TabsTrigger>
-          <TabsTrigger value="items">Items ({items.length})</TabsTrigger>
-          <TabsTrigger value="purchases">Purchases ({purchases.length})</TabsTrigger>
-          <TabsTrigger value="issues">Issues ({issues.length})</TabsTrigger>
+          {canRead('clients') && <TabsTrigger value="contacts">Contacts{contactCount != null && ` (${contactCount})`}</TabsTrigger>}
+          {canRead('inventory') && <TabsTrigger value="items">Items ({items.length})</TabsTrigger>}
+          {canRead('purchases') && <TabsTrigger value="purchases">Purchases ({purchases.length})</TabsTrigger>}
+          {canRead('issues') && <TabsTrigger value="issues">Issues ({issues.length})</TabsTrigger>}
         </TabsList>
 
         <TabsContent value="details" className="space-y-4">
@@ -357,10 +369,10 @@ export default function VendorDetail() {
                       onChange={(e) => setEditedVendor({ ...editedVendor, address: e.target.value })}
                     />
                   </div>
-                  <LocationSelector
+                  {canRead('locations') && <LocationSelector
                     value={editedVendor.location_id || null}
                     onChange={(locationId) => setEditedVendor({ ...editedVendor, location_id: locationId })}
-                  />
+                  />}
                   <div className="space-y-2">
                     <Label>Notes</Label>
                     <Textarea
@@ -387,6 +399,7 @@ export default function VendorDetail() {
                   <div className="col-span-2">
                     <p className="text-sm text-muted-foreground">Address</p>
                     <p className="whitespace-pre-wrap">{vendor.address || '-'}</p>
+                    {canRead('locations') && vendor.location_id && <Link className="quiet-link text-sm" to={`/locations/${vendor.location_id}`}>View location →</Link>}
                   </div>
                   <div className="col-span-2">
                     <p className="text-sm text-muted-foreground">Notes</p>
@@ -395,14 +408,14 @@ export default function VendorDetail() {
                 </div>
               )}
               <div className="border-t pt-4">
-                <PrimaryContactSelector entityType="vendor" entityId={id!} />
+                <PrimaryContactSelector entityType="vendor" entityId={id} fields={vendor} />
               </div>
             </CardContent>
           </Card>
         </TabsContent>
 
         <TabsContent value="contacts" className="space-y-4">
-          <AffiliatedContacts entityType="vendor" entityId={id!} />
+          {canRead('clients') && <AffiliatedContacts entityType="vendor" entityId={id} />}
         </TabsContent>
 
         <TabsContent value="items" className="space-y-4">
@@ -489,10 +502,9 @@ export default function VendorDetail() {
 
         <TabsContent value="issues" className="space-y-4">
           <div className="flex justify-end">
-            <Button onClick={() => navigate(`/issues?vendor=${id}`)}>
-              <Plus className="h-4 w-4 mr-2" />
-              Create Issue
-            </Button>
+            {canWrite('issues') && <Button asChild><Link to={`/issues/new?vendor=${id}`}>
+              <Plus />Create Issue
+            </Link></Button>}
           </div>
           <Card>
             <CardContent className="p-0">

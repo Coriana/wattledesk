@@ -1,224 +1,117 @@
 import { useState } from 'react';
-import { Dialog, DialogContent } from '@/components/ui/dialog';
-import { Progress } from '@/components/ui/progress';
-import { CompanyStep } from './steps/CompanyStep';
-import { TradingNameStep } from './steps/TradingNameStep';
-import { TaxRateStep } from './steps/TaxRateStep';
-import { BankAccountStep } from './steps/BankAccountStep';
-import { InvoiceStep } from './steps/InvoiceStep';
-import { CompletionStep } from './steps/CompletionStep';
+import { Link } from 'react-router-dom';
+import { useMutation } from '@tanstack/react-query';
+import { ArrowRight, CheckCircle2 } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
+import { Field } from '@/components/shared/Editor';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { dayKey } from '@/lib/formatting';
+import { workspace } from '@/lib/records';
+import { cn } from '@/lib/utils';
+import type { ComponentProps, FormEvent } from 'react';
 
-interface SetupWizardProps {
-  onComplete: () => void;
-}
-
-export interface WizardData {
-  company: {
-    name: string;
-    abn: string;
-    address: string;
-    email: string;
-    phone: string;
-    currency: string;
-    currencyLocale: string;
-  };
-  tradingName: {
-    name: string;
-    bankAccountName: string;
-    bsb: string;
-    accountNumber: string;
-    paypalEmail: string;
-  };
-  taxRate: {
-    name: string;
-    rate: number;
-  };
-  bankAccount: {
-    name: string;
-    bankName: string;
-    bsb: string;
-    accountNumber: string;
-    openingBalance: number;
-    openingBalanceDate: string;
-  };
-  invoice: {
-    prefix: string;
-    nextNumber: number;
-    paymentTerms: number;
-  };
-}
-
-const STEPS = [
-  { id: 1, title: 'Company Details', description: 'Tell us about your business' },
-  { id: 2, title: 'Trading Name', description: 'How you appear on invoices' },
-  { id: 3, title: 'Tax Setup', description: 'Configure your tax rates' },
-  { id: 4, title: 'Bank Account', description: 'Where you receive payments' },
-  { id: 5, title: 'Invoice Settings', description: 'Customize your invoices' },
+const steps = [
+  ['Business details','These details appear on your invoices. You can edit them later in Settings.'],
+  ['Billing defaults','Choose your usual tax rate, numbering and payment terms.'],
+  ['Bank account','Add your first account for deposits and reconciliation, or leave it blank for now.'],
+  ['Workspace ready','Your settings are saved. Start with a client or go to Today.'],
 ];
+const locales = { AUD:'en-AU', CAD:'en-CA', EUR:'de-DE', GBP:'en-GB', NZD:'en-NZ', USD:'en-US' };
+const defaults = {
+  name:'',email:'',phone:'',address:'',abn:'',currency:'AUD',locale:'en-AU',trading:'',paypal:'',
+  prefix:'INV-',number:'1',terms:'14',taxName:'GST',taxRate:'10',
+  account:'',bank:'',bsb:'',accountNumber:'',opening:'0',openingDate:dayKey(),
+};
+export type SetupDefaults = Partial<typeof defaults>;
 
-export function SetupWizard({ onComplete }: SetupWizardProps) {
-  const [currentStep, setCurrentStep] = useState(1);
-  const [isOpen, setIsOpen] = useState(true);
-  const [wizardData, setWizardData] = useState<WizardData>({
-    company: { name: '', abn: '', address: '', email: '', phone: '', currency: 'AUD', currencyLocale: 'en-AU' },
-    tradingName: { name: '', bankAccountName: '', bsb: '', accountNumber: '', paypalEmail: '' },
-    taxRate: { name: 'GST', rate: 10 },
-    bankAccount: { name: '', bankName: '', bsb: '', accountNumber: '', openingBalance: 0, openingBalanceDate: '' },
-    invoice: { prefix: 'INV-', nextNumber: 1, paymentTerms: 30 },
+export function SetupWizard({ initial, onComplete }:{initial:SetupDefaults;onComplete:()=>void}) {
+  const {canWrite} = usePermissions();
+  const [step,setStep] = useState(0);
+  const [draft,setDraft] = useState({...defaults,...initial});
+  const [dismissed,setDismissed] = useState(false);
+  const [title,description] = steps[step];
+  const done = step===3;
+  const invoice = `${draft.prefix.trim()}${String(draft.number).padStart(5,'0')}`;
+  const save = useMutation({
+    mutationFn:()=>workspace('setup',draft),
+    onSuccess:()=>setStep(3),
   });
-
-  const progress = (currentStep / (STEPS.length + 1)) * 100;
-
-  const handleNext = () => {
-    if (currentStep <= STEPS.length) {
-      setCurrentStep(currentStep + 1);
-    }
-  };
-
-  const handleBack = () => {
-    if (currentStep > 1) {
-      setCurrentStep(currentStep - 1);
-    }
-  };
-
-  const handleComplete = () => {
-    setIsOpen(false);
-    onComplete();
-  };
-
-  const updateData = <K extends keyof WizardData>(step: K, data: Partial<WizardData[K]>) => {
-    setWizardData(prev => ({
-      ...prev,
-      [step]: { ...prev[step], ...data },
-    }));
-  };
-
-  const renderStep = () => {
-    switch (currentStep) {
-      case 1:
-        return (
-          <CompanyStep
-            data={wizardData.company}
-            onUpdate={(data) => updateData('company', data)}
-            onNext={handleNext}
-          />
-        );
-      case 2:
-        return (
-          <TradingNameStep
-            data={wizardData.tradingName}
-            onUpdate={(data) => updateData('tradingName', data)}
-            onNext={handleNext}
-            onBack={handleBack}
-          />
-        );
-      case 3:
-        return (
-          <TaxRateStep
-            data={wizardData.taxRate}
-            onUpdate={(data) => updateData('taxRate', data)}
-            onNext={handleNext}
-            onBack={handleBack}
-          />
-        );
-      case 4:
-        return (
-          <BankAccountStep
-            data={wizardData.bankAccount}
-            onUpdate={(data) => updateData('bankAccount', data)}
-            onNext={handleNext}
-            onBack={handleBack}
-          />
-        );
-      case 5:
-        return (
-          <InvoiceStep
-            data={wizardData.invoice}
-            onUpdate={(data) => updateData('invoice', data)}
-            onNext={handleNext}
-            onBack={handleBack}
-          />
-        );
-      case 6:
-        return (
-          <CompletionStep
-            wizardData={wizardData}
-            onComplete={handleComplete}
-          />
-        );
-      default:
-        return null;
-    }
-  };
-
-  return (
-    <Dialog open={isOpen} onOpenChange={() => {}}>
-      <DialogContent 
-        className="sm:max-w-[600px] p-0 gap-0 overflow-hidden"
-        onPointerDownOutside={(e) => e.preventDefault()}
-        onEscapeKeyDown={(e) => e.preventDefault()}
-      >
-        {/* Header */}
-        <div className="px-6 pt-6 pb-4 border-b bg-muted/30">
-          <h2 className="text-2xl font-bold text-foreground">
-            {currentStep <= STEPS.length ? 'Welcome to WorkFlow!' : 'Setup Complete'}
-          </h2>
-          <p className="text-muted-foreground mt-1">
-            {currentStep <= STEPS.length 
-              ? "Let's set up your business in just a few steps"
-              : "You're ready to start using the app"
-            }
-          </p>
-          
-          {/* Progress */}
-          {currentStep <= STEPS.length && (
-            <div className="mt-4">
-              <div className="flex justify-between text-sm text-muted-foreground mb-2">
-                <span>Step {currentStep} of {STEPS.length}</span>
-                <span>{STEPS[currentStep - 1]?.title}</span>
-              </div>
-              <Progress value={progress} className="h-2" />
-            </div>
-          )}
+  function field(key:keyof typeof defaults,label:string,props:Partial<ComponentProps<typeof Field>>={}) {
+    return <Field id={key} label={label} value={draft[key]}
+      onChange={e=>setDraft({...draft,[key]:e.target.value})} {...props} />;
+  }
+  function handleNext(e:FormEvent) {
+    e.preventDefault();
+    if (step===2 || (step===1 && !canWrite('banking'))) save.mutate();
+    else setStep(step+1);
+  }
+  function handleClose() {
+    if (save.isPending) return;
+    if (done) onComplete();
+    else setDismissed(true);
+  }
+  if (dismissed) return <div className="panel flex flex-wrap items-center justify-between gap-3 p-4">
+    <span>Finish setting up your business and billing details.</span>
+    <Button variant="outline" onClick={()=>setDismissed(false)}>Resume setup</Button>
+  </div>;
+  return <Dialog open onOpenChange={value=>!value && handleClose()}>
+    <DialogContent className="max-w-[min(94vw,36rem)] gap-5 p-5 sm:p-7">
+      <div className="space-y-2">
+        {done ? <CheckCircle2 className="mb-4 size-8 text-success" /> :
+          <p className="eyebrow">Workspace setup · Step {step+1} of {canWrite('banking')?3:2}</p>}
+        <DialogTitle className="text-xl">{title}</DialogTitle>
+        <DialogDescription>{description}</DialogDescription>
+        {!done && <div className="flex gap-1 pt-2" aria-hidden>
+          {[0,1,2].slice(0,canWrite('banking')?3:2).map(i=><div key={i} className={cn('h-1 flex-1 rounded-full bg-muted',i<=step && 'bg-primary')} />)}
+        </div>}
+      </div>
+      {done ? <div className="space-y-4">
+        <p className="rounded-lg bg-muted p-4">{draft.name} · {draft.currency} · First invoice {invoice}</p>
+        <div className="flex flex-wrap gap-2">
+          {canWrite('clients') && <Button asChild><Link to="/clients/new" onClick={onComplete}>Add first client <ArrowRight /></Link></Button>}
+          {canWrite('jobs') && <Button variant="outline" asChild><Link to="/jobs/new" onClick={onComplete}>Create job</Link></Button>}
+          <Button variant="ghost" onClick={onComplete}>Go to Today</Button>
         </div>
-
-        {/* Step Indicators */}
-        {currentStep <= STEPS.length && (
-          <div className="px-6 py-3 border-b bg-background">
-            <div className="flex justify-between">
-              {STEPS.map((step) => (
-                <div
-                  key={step.id}
-                  className={`flex items-center gap-2 ${
-                    step.id === currentStep
-                      ? 'text-primary'
-                      : step.id < currentStep
-                      ? 'text-primary/60'
-                      : 'text-muted-foreground'
-                  }`}
-                >
-                  <div
-                    className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-medium ${
-                      step.id === currentStep
-                        ? 'bg-primary text-primary-foreground'
-                        : step.id < currentStep
-                        ? 'bg-primary/20 text-primary'
-                        : 'bg-muted text-muted-foreground'
-                    }`}
-                  >
-                    {step.id < currentStep ? '✓' : step.id}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Content */}
-        <div className="px-6 py-6 min-h-[300px]">
-          {renderStep()}
+      </div> : <form key={step} onSubmit={handleNext} className="space-y-5">
+        {step===0 && <div className="grid gap-4 sm:grid-cols-2">
+          {field('name','Company name',{required:true,pattern:'.*\\S.*',autoFocus:true})}
+          {field('trading','Trading name')}
+          {field('email','Company email',{type:'email'})}
+          {field('phone','Phone',{type:'tel'})}
+          {field('address','Business address')}
+          {field('abn','ABN / tax ID')}
+          <label className="grid gap-2 font-medium">Currency
+            <input aria-label="Currency" className="h-10 rounded-md border border-input bg-background px-3 font-normal" list="currencies"
+              required maxLength={3} pattern="[A-Z]{3}" value={draft.currency}
+              onChange={e=>{const currency=e.target.value.toUpperCase();setDraft({...draft,currency,locale:locales[currency] || draft.locale});}} />
+            <datalist id="currencies">{Object.keys(locales).map(c=><option key={c} value={c} />)}</datalist>
+          </label>
+          {field('locale','Number format',{required:true,pattern:'[a-z]{2}(-[A-Z]{2})?',placeholder:'en-AU'})}
+        </div>}
+        {step===1 && <div className="grid grid-cols-2 gap-4">
+          {field('taxName','Tax name',{required:true,autoFocus:true})}
+          {field('taxRate','Tax rate (%)',{type:'number',step:'.01',min:0,max:100,required:true})}
+          {field('prefix','Invoice prefix',{required:true,maxLength:10,pattern:'.*[^\\s\\-].*'})}
+          {field('number','Starting number',{type:'number',min:1,required:true})}
+          {field('terms','Terms (days)',{type:'number',min:0,max:365,required:true})}
+          {field('paypal','PayPal email',{type:'email'})}
+          <div className="col-span-2 rounded-lg bg-muted p-3">First invoice: <strong>{invoice}</strong> · {Number(draft.terms)?`Due in ${draft.terms} days`:'Due on receipt'}</div>
+        </div>}
+        {step===2 && <div className="grid gap-4 sm:grid-cols-2">
+          {field('account','Account name',{autoFocus:true,required:!!(draft.bank || draft.bsb || draft.accountNumber || Number(draft.opening))})}
+          {field('bank','Bank name')}
+          {field('bsb','BSB')}
+          {field('accountNumber','Account number')}
+          {field('opening','Opening balance',{type:'number',step:'.01'})}
+          {field('openingDate','Balance date',{type:'date',required:true})}
+        </div>}
+        {save.error && <p role="alert" className="text-destructive">{save.error.message}</p>}
+        <div className="flex justify-between gap-2 border-t pt-4">
+          <Button type="button" variant="ghost" disabled={save.isPending} onClick={()=>step?setStep(step-1):handleClose()}>{step?'Back':'Set up later'}</Button>
+          <Button type="submit" disabled={save.isPending}>{save.isPending?'Saving…':step===(canWrite('banking')?2:1)?'Finish setup':'Continue'}<ArrowRight /></Button>
         </div>
-      </DialogContent>
-    </Dialog>
-  );
+      </form>}
+    </DialogContent>
+  </Dialog>;
 }

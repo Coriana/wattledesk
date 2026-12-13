@@ -1,5 +1,5 @@
 /**
- * The fixed set of resources exposed by the Client Flow external API
+ * The fixed set of resources exposed by the WattleDesk external API
  * (mirrors RESOURCE_MAP in server/routes/external-api.ts of the main app).
  *
  * This list is intentionally hardcoded rather than discovered at runtime:

@@ -1,12 +1,11 @@
 import { useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Plus, Search, Star, UserMinus, User } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import {
   Dialog,
@@ -18,10 +17,14 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useConfirm } from '@/components/ConfirmDialog';
+import { setPrimaryAffiliation, useOrganizationAffiliations, useRefreshContacts } from '@/components/PrimaryContactSelector';
+import { EmptyState, ErrorState, LoadingState } from '@/components/shared/Workspace';
 import { useToast } from '@/hooks/use-toast';
+import { useAuth } from '@/contexts/AuthContext';
+import { usePermissions } from '@/contexts/PermissionContext';
 import { supabase } from '@/integrations/supabase/client';
 import type { Tables } from '@/integrations/supabase/types';
-import { todayLocal } from '@/lib/dates';
+import { formatDisplayDate, todayLocal } from '@/lib/dates';
 import { cn } from '@/lib/utils';
 
 type Contact = Tables<'contacts'>;
@@ -41,15 +44,18 @@ const emptyNewPerson = { name: '', title: '', email: '', phone: '' };
 export default function AffiliatedContacts({ entityType, entityId }: AffiliatedContactsProps) {
   const { toast } = useToast();
   const confirm = useConfirm();
-  const queryClient = useQueryClient();
+  const { user } = useAuth();
+  const { canWrite } = usePermissions();
+  const writable = canWrite('clients') && canWrite(entityType === 'client' ? 'clients' : 'vendors');
   const entityColumn = entityType === 'client' ? 'client_id' : 'vendor_id';
-  const affiliationsKey = ['affiliated-contacts', entityType, entityId];
+  const refreshContacts = useRefreshContacts();
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [mode, setMode] = useState<'new' | 'link'>('new');
   const [saving, setSaving] = useState(false);
 
   const [newPerson, setNewPerson] = useState(emptyNewPerson);
+  const [createdPersonId, setCreatedPersonId] = useState<string>();
   const [newPersonPrimary, setNewPersonPrimary] = useState(false);
   const [newPersonStartDate, setNewPersonStartDate] = useState(todayLocal());
   const [newPersonEndDate, setNewPersonEndDate] = useState('');
@@ -61,24 +67,13 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
   const [linkStartDate, setLinkStartDate] = useState(todayLocal());
   const [linkEndDate, setLinkEndDate] = useState('');
 
-  const { data: affiliations = [], isLoading } = useQuery({
-    queryKey: affiliationsKey,
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from('contact_affiliations')
-        .select('*, contacts(*)')
-        .eq(entityColumn, entityId)
-        .is('end_date', null)
-        .order('is_primary', { ascending: false });
-      if (error) throw new Error(error.message);
-      return (data || []) as ContactAffiliation[];
-    },
-  });
+  const { data: affiliations = [], isLoading, isError, refetch } = useOrganizationAffiliations(entityType, entityId);
 
-  const currentContactIds = new Set(affiliations.map(a => a.contact_id));
+  const currentAffiliations = affiliations.filter(a => !a.end_date);
+  const currentContactIds = new Set(currentAffiliations.map(a => a.contact_id));
 
   const { data: searchableContacts = [] } = useQuery({
-    queryKey: ['contacts-searchable'],
+    queryKey: ['contacts-searchable', user?.id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from('contacts')
@@ -92,22 +87,24 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
   });
 
   const linkCandidates = searchableContacts.filter(c => {
-    if (currentContactIds.has(c.id)) return false;
+    if (!linkEndDate && currentContactIds.has(c.id)) return false;
     const q = linkSearch.trim().toLowerCase();
     if (!q) return true;
     return c.name.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q);
   });
 
-  const sortedAffiliations = [...affiliations].sort((a, b) => {
+  const sortedCurrent = currentAffiliations.sort((a, b) => {
     if (!!a.is_primary !== !!b.is_primary) {
       return a.is_primary ? -1 : 1;
     }
     return (a.contacts?.name ?? '').localeCompare(b.contacts?.name ?? '');
   });
+  const sortedAffiliations = [...sortedCurrent, ...affiliations.filter(a => a.end_date)];
 
   function resetDialog() {
     setMode('new');
     setNewPerson(emptyNewPerson);
+    setCreatedPersonId(undefined);
     setNewPersonPrimary(false);
     setNewPersonStartDate(todayLocal());
     setNewPersonEndDate('');
@@ -119,71 +116,55 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
     setLinkEndDate('');
   }
 
-  function invalidateAffiliations() {
-    queryClient.invalidateQueries({ queryKey: affiliationsKey });
-  }
-
-  /** Clear `is_primary` on every current affiliation for this client or vendor. */
-  async function clearCurrentPrimary() {
-    await supabase
-      .from('contact_affiliations')
-      .update({ is_primary: false })
-      .eq(entityColumn, entityId)
-      .eq('is_primary', true)
-      .is('end_date', null);
-  }
-
   async function handleCreateNewPerson() {
     if (!newPerson.name.trim()) {
       toast({ title: 'Error', description: 'Name is required', variant: 'destructive' });
       return;
     }
 
-    if (newPersonEndDate && newPersonStartDate && newPersonEndDate < newPersonStartDate) {
+    if (newPersonEndDate && newPersonEndDate < (newPersonStartDate || todayLocal())) {
       toast({ title: 'Error', description: 'End date cannot be before start date', variant: 'destructive' });
       return;
     }
 
     setSaving(true);
-    const { data: contact, error: contactError } = await supabase
-      .from('contacts')
-      .insert({
-        name: newPerson.name.trim(),
-        email: newPerson.email.trim() || null,
-        phone: newPerson.phone.trim() || null,
-      })
-      .select()
-      .single();
-
-    if (contactError || !contact) {
-      toast({ title: 'Error', description: contactError?.message ?? 'Failed to create contact', variant: 'destructive' });
-      setSaving(false);
-      return;
+    let contactId = createdPersonId;
+    if (!contactId) {
+      const { data: contact, error } = await supabase
+        .from('contacts')
+        .insert({
+          name: newPerson.name.trim(),
+          email: newPerson.email.trim() || null,
+          phone: newPerson.phone.trim() || null,
+        })
+        .select()
+        .single();
+      if (error || !contact) {
+        toast({ title: 'Could not create contact', description: error?.message, variant: 'destructive' });
+        setSaving(false);
+        return;
+      }
+      contactId = contact.id;
+      setCreatedPersonId(contactId);
     }
 
-    if (newPersonPrimary) {
-      await clearCurrentPrimary();
-    }
-
-    const { error: affiliationError } = await supabase.from('contact_affiliations').insert({
-      contact_id: contact.id,
+    const { error } = await supabase.from('contact_affiliations').insert({
+      contact_id: contactId,
       [entityColumn]: entityId,
       title: newPerson.title.trim() || null,
       is_primary: newPersonPrimary,
       start_date: newPersonStartDate || todayLocal(),
       end_date: newPersonEndDate || null,
-    });
+    }).select().single();
 
-    setSaving(false);
-    if (affiliationError) {
-      toast({ title: 'Error', description: affiliationError.message, variant: 'destructive' });
+    if (error) {
+      toast({ title: 'Person created, affiliation could not be saved', description: error.message, variant: 'destructive' });
+      setSaving(false);
+      void refreshContacts();
       return;
     }
 
-    toast({ title: 'Success', description: 'Contact added' });
-    setDialogOpen(false);
-    resetDialog();
-    invalidateAffiliations();
+    await completeAffiliation('Contact added');
   }
 
   async function handleLinkExisting() {
@@ -192,16 +173,12 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
       return;
     }
 
-    if (linkEndDate && linkStartDate && linkEndDate < linkStartDate) {
+    if (linkEndDate && linkEndDate < (linkStartDate || todayLocal())) {
       toast({ title: 'Error', description: 'End date cannot be before start date', variant: 'destructive' });
       return;
     }
 
     setSaving(true);
-
-    if (linkPrimary) {
-      await clearCurrentPrimary();
-    }
 
     const { error } = await supabase.from('contact_affiliations').insert({
       contact_id: linkSelectedId,
@@ -210,32 +187,34 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
       is_primary: linkPrimary,
       start_date: linkStartDate || todayLocal(),
       end_date: linkEndDate || null,
-    });
+    }).select().single();
 
-    setSaving(false);
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
+      setSaving(false);
       return;
     }
 
-    toast({ title: 'Success', description: 'Contact linked' });
-    setDialogOpen(false);
-    resetDialog();
-    invalidateAffiliations();
+    await completeAffiliation('Contact linked');
   }
 
-  async function handleSetPrimary(affiliation: ContactAffiliation) {
-    await clearCurrentPrimary();
-    const { error } = await supabase
-      .from('contact_affiliations')
-      .update({ is_primary: true })
-      .eq('id', affiliation.id);
+  async function completeAffiliation(title: string) {
+    setDialogOpen(false);
+    resetDialog();
+    toast({ title });
+    await refreshContacts();
+    setSaving(false);
+  }
 
-    if (error) {
+  async function handleSetPrimary(affiliation: Tables<'contact_affiliations'>) {
+    setSaving(true);
+    try {
+      await setPrimaryAffiliation(entityType, entityId, affiliation.id);
+    } catch (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
-    } else {
-      toast({ title: 'Success', description: 'Primary contact updated' });
-      invalidateAffiliations();
+    } finally {
+      await refreshContacts();
+      setSaving(false);
     }
   }
 
@@ -247,39 +226,39 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
       confirmLabel: 'End Affiliation',
     }))) return;
 
+    setSaving(true);
+    const today = todayLocal();
     const { error } = await supabase
       .from('contact_affiliations')
-      .update({ end_date: todayLocal() })
+      .update({ end_date: affiliation.start_date > today ? affiliation.start_date : today })
       .eq('id', affiliation.id);
 
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
     } else {
       toast({ title: 'Success', description: 'Affiliation ended' });
-      invalidateAffiliations();
+      await refreshContacts();
     }
+    setSaving(false);
   }
 
-  if (isLoading) {
-    return <div className="text-muted-foreground">Loading contacts...</div>;
-  }
+  if (isLoading) return <LoadingState />;
+  if (isError) return <ErrorState message="Could not load affiliated contacts" retry={refetch} />;
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
-        <CardTitle className="flex items-center gap-2">
-          <User className="h-5 w-5" />
-          Contacts ({affiliations.length})
-        </CardTitle>
-        <Dialog
+    <section className="panel">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
+        <h2 className="section-title">Contacts · {currentAffiliations.length} current</h2>
+        {writable && <Dialog
           open={dialogOpen}
           onOpenChange={(open) => {
+            if (saving) return;
             setDialogOpen(open);
             if (!open) resetDialog();
           }}
         >
           <DialogTrigger asChild>
-            <Button size="sm">
+            <Button size="sm" disabled={saving}>
               <Plus className="h-4 w-4 mr-2" />
               Add Contact
             </Button>
@@ -298,7 +277,7 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                 <div className="space-y-2">
                   <Label>Name *</Label>
                   <Input
-                    value={newPerson.name}
+                    value={newPerson.name} disabled={!!createdPersonId}
                     onChange={(e) => setNewPerson({ ...newPerson, name: e.target.value })}
                     placeholder="Full name"
                   />
@@ -316,7 +295,7 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                     <Label>Email</Label>
                     <Input
                       type="email"
-                      value={newPerson.email}
+                      value={newPerson.email} disabled={!!createdPersonId}
                       onChange={(e) => setNewPerson({ ...newPerson, email: e.target.value })}
                       placeholder="email@example.com"
                     />
@@ -324,7 +303,7 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                   <div className="space-y-2">
                     <Label>Phone</Label>
                     <Input
-                      value={newPerson.phone}
+                      value={newPerson.phone} disabled={!!createdPersonId}
                       onChange={(e) => setNewPerson({ ...newPerson, phone: e.target.value })}
                       placeholder="Phone number"
                     />
@@ -431,26 +410,26 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                   />
                   <Label htmlFor="link-primary">Set as primary contact</Label>
                 </div>
-                <Button className="w-full" onClick={handleLinkExisting} disabled={saving || !linkSelectedId}>
+                <Button className="w-full" onClick={handleLinkExisting} disabled={saving || !linkCandidates.some(contact => contact.id === linkSelectedId)}>
                   {saving ? 'Linking...' : 'Link Contact'}
                 </Button>
               </TabsContent>
             </Tabs>
           </DialogContent>
-        </Dialog>
-      </CardHeader>
-      <CardContent>
+        </Dialog>}
+      </div>
+      <div className="p-4">
         {sortedAffiliations.length === 0 ? (
-          <p className="text-muted-foreground text-center py-4">No contacts yet</p>
+          <EmptyState title="No contacts yet" icon={User} />
         ) : (
           <div className="space-y-2">
             {sortedAffiliations.map(affiliation => {
               const contact = affiliation.contacts;
               return (
-                <div key={affiliation.id} className="flex items-center justify-between p-3 border rounded-lg">
-                  <div className="flex-1">
-                    <div className="flex items-center gap-2">
-                      <Link to={`/contacts/${affiliation.contact_id}`} className="font-medium hover:underline">
+                <div key={affiliation.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Link to={`/contacts/${affiliation.contact_id}`} className="quiet-link font-medium">
                         {contact?.name ?? 'Unknown'}
                       </Link>
                       {affiliation.title && (
@@ -462,19 +441,24 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                           Primary
                         </Badge>
                       )}
+                      {affiliation.end_date && <Badge variant="outline">Past</Badge>}
                     </div>
-                    <div className="text-sm text-muted-foreground">
-                      {contact?.email && <span className="mr-4">{contact.email}</span>}
-                      {contact?.phone && <span>{contact.phone}</span>}
+                    <div className="flex flex-wrap gap-x-4 text-sm">
+                      {contact?.email && <a className="quiet-link break-all" href={`mailto:${contact.email}`}>{contact.email}</a>}
+                      {contact?.phone && <a className="quiet-link" href={`tel:${contact.phone}`}>{contact.phone}</a>}
                     </div>
+                    <p className="text-xs text-muted-foreground">
+                      {formatDisplayDate(affiliation.start_date)} → {affiliation.end_date ? formatDisplayDate(affiliation.end_date) : 'Current'}
+                    </p>
                   </div>
-                  <div className="flex items-center gap-1">
+                  {writable && !affiliation.end_date && <div className="flex items-center gap-1">
                     {!affiliation.is_primary && (
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => handleSetPrimary(affiliation)}
-                        title="Set as primary contact"
+                        aria-label="Set as primary contact"
+                        disabled={saving}
                       >
                         <Star className="h-4 w-4" />
                       </Button>
@@ -483,17 +467,18 @@ export default function AffiliatedContacts({ entityType, entityId }: AffiliatedC
                       variant="ghost"
                       size="sm"
                       onClick={() => handleEndAffiliation(affiliation)}
-                      title="End affiliation"
+                      aria-label="End affiliation"
+                      disabled={saving}
                     >
                       <UserMinus className="h-4 w-4" />
                     </Button>
-                  </div>
+                  </div>}
                 </div>
               );
             })}
           </div>
         )}
-      </CardContent>
-    </Card>
+      </div>
+    </section>
   );
 }

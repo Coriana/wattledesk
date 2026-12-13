@@ -1,4 +1,4 @@
--- SQLite Schema for Client-Flow Application
+-- WattleDesk SQLite schema
 -- Converted from Supabase PostgreSQL schema
 
 -- Enable foreign keys
@@ -56,6 +56,16 @@ CREATE TABLE IF NOT EXISTS role_permissions (
   permission TEXT CHECK(permission IN ('none', 'read', 'write')),
   created_at TEXT DEFAULT (datetime('now')),
   UNIQUE(role_id, resource_id)
+);
+
+-- Account invitations and password recovery
+CREATE TABLE IF NOT EXISTS account_links (
+  digest TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK(purpose IN ('invite','reset')),
+  role_id TEXT REFERENCES roles(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  UNIQUE(email,purpose)
 );
 
 -- User Roles
@@ -236,6 +246,26 @@ CREATE INDEX IF NOT EXISTS idx_contact_affiliations_contact ON contact_affiliati
 CREATE INDEX IF NOT EXISTS idx_contact_affiliations_client ON contact_affiliations(client_id);
 CREATE INDEX IF NOT EXISTS idx_contact_affiliations_vendor ON contact_affiliations(vendor_id);
 
+-- Promote one person and demote the previous primary in the same statement.
+-- Keep previous affiliations and primary roles at other organisations intact.
+CREATE TRIGGER IF NOT EXISTS trg_contact_primary_insert
+BEFORE INSERT ON contact_affiliations
+WHEN NEW.is_primary = 1 AND NEW.end_date IS NULL
+BEGIN
+  UPDATE contact_affiliations SET is_primary = 0, updated_at = datetime('now')
+  WHERE is_primary = 1 AND end_date IS NULL
+    AND (client_id = NEW.client_id OR vendor_id = NEW.vendor_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contact_primary_update
+BEFORE UPDATE OF is_primary, end_date ON contact_affiliations
+WHEN NEW.is_primary = 1 AND NEW.end_date IS NULL
+BEGIN
+  UPDATE contact_affiliations SET is_primary = 0, updated_at = datetime('now')
+  WHERE id <> NEW.id AND is_primary = 1 AND end_date IS NULL
+    AND (client_id = NEW.client_id OR vendor_id = NEW.vendor_id);
+END;
+
 -- Keep clients.contact_name/contact_email/contact_phone and
 -- vendors.contact_name/contact_email/contact_phone (read by invoice-emailing
 -- fallback and the external API) in sync with each org's *current primary*
@@ -398,6 +428,7 @@ CREATE TABLE IF NOT EXISTS timesheets (
 -- Expenses
 CREATE TABLE IF NOT EXISTS expenses (
   id TEXT PRIMARY KEY,
+  purchase_id TEXT REFERENCES purchases(id),
   job_id TEXT REFERENCES jobs(id),
   vendor_id TEXT REFERENCES vendors(id),
   date TEXT NOT NULL,
@@ -638,6 +669,7 @@ CREATE TABLE IF NOT EXISTS invoice_lines (
 -- Payments
 CREATE TABLE IF NOT EXISTS payments (
   id TEXT PRIMARY KEY,
+  bank_account_id TEXT REFERENCES bank_accounts(id),
   invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
   date TEXT NOT NULL,
   amount REAL NOT NULL,
@@ -655,6 +687,7 @@ CREATE TABLE IF NOT EXISTS payments (
 -- Purchases
 CREATE TABLE IF NOT EXISTS purchases (
   id TEXT PRIMARY KEY,
+  bank_account_id TEXT REFERENCES bank_accounts(id),
   vendor_id TEXT REFERENCES vendors(id),
   vendor_name TEXT,
   date TEXT DEFAULT (date('now')),
@@ -728,6 +761,7 @@ CREATE TABLE IF NOT EXISTS bank_transactions (
   balance_after REAL,
   reference TEXT,
   is_reconciled INTEGER DEFAULT 0,
+  balance_effect REAL DEFAULT 0,
   reconciled_at TEXT,
   reconciled_by TEXT,
   matched_payment_id TEXT REFERENCES payments(id),
@@ -935,6 +969,30 @@ CREATE TABLE IF NOT EXISTS company_settings (
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now'))
 );
+
+-- Keep invoice defaults, purchase tax and the settings badge in sync in the same write.
+CREATE TRIGGER IF NOT EXISTS company_tax_default
+AFTER UPDATE OF default_tax_rate_id ON company_settings
+WHEN NEW.default_tax_rate_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'Choose an active tax rate.')
+    WHERE NOT EXISTS (SELECT 1 FROM tax_rates WHERE id=NEW.default_tax_rate_id AND is_active=1);
+  UPDATE tax_rates SET is_default=(id=NEW.default_tax_rate_id);
+  UPDATE company_settings SET default_tax_rate=(SELECT rate FROM tax_rates WHERE id=NEW.default_tax_rate_id)
+    WHERE id=NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trading_name_default
+AFTER UPDATE OF is_default ON trading_names WHEN NEW.is_default=1
+BEGIN
+  UPDATE trading_names SET is_default=0 WHERE id!=NEW.id AND is_default=1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS keep_reconciled_statement
+BEFORE DELETE ON bank_transactions WHEN OLD.is_reconciled=1
+BEGIN
+  SELECT RAISE(ABORT, 'Undo reconciliation before deleting a matched transaction.');
+END;
 
 -- API Keys
 CREATE TABLE IF NOT EXISTS api_keys (

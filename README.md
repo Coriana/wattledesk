@@ -1,6 +1,6 @@
-# Client Flow
+# WattleDesk
 
-Business management app with a React/Vite frontend and a local Express/SQLite backend.
+WattleDesk is a self-hosted workspace for service businesses. Keep clients and contacts together, track jobs, time and equipment, then invoice the work and reconcile payments. Your records live in a local SQLite database.
 
 ## Stack
 
@@ -10,14 +10,32 @@ Business management app with a React/Vite frontend and a local Express/SQLite ba
 
 ## Requirements
 
-- Node.js + npm
+- Node.js 20 or newer and npm, or Docker with the Compose plugin
+
+## Run with Docker
+
+```sh
+git clone https://github.com/Coriana/wattledesk.git
+cd wattledesk
+umask 077
+test -f .env || printf 'JWT_SECRET=%s\n' "$(openssl rand -hex 32)" > .env
+docker compose up -d --build --wait
+```
+
+Open [WattleDesk](http://localhost:18101) and set the owner password. The database and uploaded files are stored under `./data`. For deployment options, see [`.env.example`](.env.example).
+
+### Upgrading an existing workspace
+
+Keep the existing `.env` and database directory. If you moved the checkout, set `DATA_DIR` to the absolute path of the original `data` directory. Uploads default to `DATA_DIR/uploads`; set `UPLOADS_DIR` if your files are in `server/uploads` or another directory. Stop the previous app before starting WattleDesk on the same database. The first startup migrates existing contacts and billing settings.
+
+To keep an existing address, set `APP_PORT` to the original port and set `APP_URL` and `CORS_ORIGIN` to the URL you open in the browser. For a separate instance with named volumes, see [Isolated Docker workspace](#isolated-docker-workspace).
 
 ## Local setup
 
 1) Install dependencies
 
 ```sh
-npm install
+npm ci
 ```
 
 2) Create `.env.local`
@@ -29,6 +47,7 @@ API_PORT=3001
 DATABASE_PATH=./data/app.db
 JWT_SECRET=your-secret-key
 CORS_ORIGIN=http://localhost:8080
+APP_URL=http://localhost:8080
 
 # SMTP (optional - for sending invoices/invites via email)
 SMTP_HOST=smtp.gmail.com
@@ -38,19 +57,36 @@ SMTP_PASS=your-app-password
 SMTP_FROM=your-email@gmail.com
 ```
 
-3) Start development servers (frontend + backend)
+3) Export the settings for the API and start the development servers (frontend + backend)
 
 ```sh
+set -a
+. ./.env.local
+set +a
 npm run dev
 ```
 
 Frontend: http://localhost:8080
 Backend API: http://localhost:3001/api
 
+## Isolated Docker workspace
+
+Use `compose.ui.yml` to run a separate instance on [127.0.0.1:18102](http://127.0.0.1:18102). It has its own Docker volumes for SQLite and uploads. If upgrading an existing isolated instance, use `docker compose -p client-flow-ui -f compose.ui.yml` for each command to keep its original volumes and reuse its `.env.ui.local`. For a new workspace:
+
+```sh
+umask 077
+test -f .env.ui.local || printf 'JWT_SECRET=%s\nAPP_URL=http://127.0.0.1:18102\nCORS_ORIGIN=http://127.0.0.1:18102\n' "$(openssl rand -hex 32)" > .env.ui.local
+docker compose -f compose.ui.yml up -d --build --wait
+curl -fsS http://127.0.0.1:18102/api/health
+```
+
+Use `docker compose -f compose.ui.yml stop` to stop it and `docker compose -f compose.ui.yml start` to resume. Add the optional SMTP variables to `.env.ui.local` and set `APP_URL` to the address recipients will open for invitations and password resets. Apply changes with `docker compose -f compose.ui.yml up -d --wait`.
+
 ## Default login
 
 - Email: `admin@localhost`
-- Password: `admin123`
+- On a fresh database, open the login page and set the initial owner's password (at least 8 characters).
+- Under **Team → Add member**, set an initial password or choose **Invite with a link**. You can copy the link even when SMTP is unavailable.
 
 ## Scripts
 
@@ -61,6 +97,8 @@ npm run dev:server    # API server only
 npm run build         # Production build
 npm run build:dev     # Development build
 npm run lint          # ESLint
+npm run typecheck     # Check server types
+npm run test:run      # Run the server integration suite with Vitest
 npm run preview       # Preview production build
 npm run db:reset      # Reset SQLite database
 ```
@@ -92,7 +130,7 @@ Programmatic access for integrations and AI tools:
 - **Scoped access:** Limit keys to specific resources (clients, jobs, invoices, etc.)
 - **Request logging:** All API requests are logged with method, endpoint, status, duration, and IP address
 - **Per-key usage:** View request logs filtered by specific API key
-- See `api-examples.md` for detailed usage examples
+- See the [API examples](api-examples.md), [OpenAPI spec](openapi.yaml) and [MCP server](mcp-server/README.md).
 
 ### Reports
 
@@ -123,4 +161,4 @@ Configure these in `.env.local` if you want different values - see `.env.example
 ## Notes
 
 - The local database file lives at `data/app.db` and is gitignored.
-- No test framework is configured yet.
+- Server integration tests use isolated temporary databases.

@@ -13,6 +13,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useConfirm } from '@/components/ConfirmDialog';
 import { useToast } from '@/hooks/use-toast';
+import { useRecordMode } from '@/hooks/useWorkspace';
+import { Facts, RecordOverview } from '@/components/shared/RecordOverview';
 import { ArrowLeft, Save, Trash2, MapPin, Building2, Users, HardDrive, Briefcase, Plus, X } from 'lucide-react';
 
 interface LocationContact {
@@ -177,6 +179,7 @@ export default function LocationDetail() {
         toast({ title: 'Error', description: error.message, variant: 'destructive' });
       } else {
         toast({ title: 'Success', description: 'Location saved' });
+        mode.done();
       }
     }
     setSaving(false);
@@ -245,13 +248,34 @@ export default function LocationDetail() {
     fetchContacts();
   }
 
+  const mode = useRecordMode('locations',location.name);
   if (loading) return <div className="p-8">Loading...</div>;
+  if (mode.overview) return <RecordOverview label="Locations" back={mode.back} title={location.name} status={location.is_active?'active':'inactive'} edit={mode.writable?mode.edit:null}>
+    <div className="grid items-start gap-4 lg:grid-cols-2">
+      <Facts title="Site details" values={{
+        Type:location.location_type,Address:[location.address_line1,location.address_line2,location.city,location.state,location.postcode,location.country].filter(Boolean).join(', '),
+        Phone:location.phone,Email:location.email,Notes:location.notes,
+      }} />
+      <div className="space-y-4">
+        <section className="panel divide-y"><div className="panel-heading"><h2 className="section-title">Contacts ({contacts.length})</h2></div>
+          {contacts.map(c=><div className="space-y-1 p-4" key={c.id}><p className="font-medium">{c.name} {c.is_primary?'· Primary':''}</p>
+            <a href={`tel:${c.phone}`} className="quiet-link block">{c.phone}</a><a href={`mailto:${c.email}`} className="quiet-link break-all">{c.email}</a></div>)}
+        </section>
+        <section className="panel divide-y">
+          {Object.entries({clients:linkedClients,jobs:linkedJobs,assets:linkedAssets,vendors:linkedVendors}).map(([resource,records])=>mode.canRead(resource) && <div className="space-y-2 p-4" key={resource}>
+            <h2 className="section-title capitalize">{resource} ({records.length})</h2>
+            {records.map(r=><Link className="quiet-link block" key={r.id} to={`/${resource}/${r.id}`}>{r.name}</Link>)}
+          </div>)}
+        </section>
+      </div>
+    </div>
+  </RecordOverview>;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" size="icon" asChild>
-          <Link to="/locations">
+          <Link aria-label="Cancel" to={isNew?mode.back:`/locations/${id}`} onClick={()=>!isNew && fetchLocation()}>
             <ArrowLeft className="h-4 w-4" />
           </Link>
         </Button>
@@ -310,7 +334,7 @@ export default function LocationDetail() {
                     value={location.location_type || '__none__'}
                     onValueChange={(v) => setLocation({ ...location, location_type: v === '__none__' ? '' : v })}
                   >
-                    <SelectTrigger>
+                    <SelectTrigger aria-label="Type">
                       <SelectValue placeholder="Select type" />
                     </SelectTrigger>
                     <SelectContent>
@@ -325,8 +349,8 @@ export default function LocationDetail() {
                 </div>
                 <div className="flex items-center justify-between">
                   <Label>Active</Label>
-                  <Switch
-                    checked={location.is_active}
+                  <Switch aria-label="Active"
+                    checked={!!location.is_active}
                     onCheckedChange={(checked) => setLocation({ ...location, is_active: checked })}
                   />
                 </div>
@@ -488,8 +512,8 @@ export default function LocationDetail() {
                           <TableCell>{contact.phone || '-'}</TableCell>
                           <TableCell>{contact.email || '-'}</TableCell>
                           <TableCell>
-                            <Switch
-                              checked={contact.is_primary}
+                            <Switch aria-label={`Primary contact: ${contact.name}`}
+                              checked={!!contact.is_primary}
                               onCheckedChange={() => handleSetPrimaryContact(contact.id)}
                             />
                           </TableCell>
@@ -497,7 +521,7 @@ export default function LocationDetail() {
                             <Button
                               variant="ghost"
                               size="icon"
-                              onClick={() => handleDeleteContact(contact.id)}
+                              aria-label={`Remove ${contact.name}`} onClick={() => handleDeleteContact(contact.id)}
                             >
                               <X className="h-4 w-4" />
                             </Button>

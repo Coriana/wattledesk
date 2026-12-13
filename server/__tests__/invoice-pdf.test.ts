@@ -5,6 +5,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createTestApp, login } from './helpers.js';
+import { saveDraft } from './billingFixtures.js';
 
 let app: Express;
 let token: string;
@@ -39,63 +40,23 @@ beforeAll(async () => {
   expect(clientRes.status).toBe(201);
   clientId = clientRes.body.id;
 
-  const invoiceARes = await auth(request(app).post('/api/invoices')).send({
+  const invoiceARes = await saveDraft(app, token, {
     invoice_number: INVOICE_A_NUMBER,
     client_id: clientId,
-    issue_date: '2026-07-01',
-    due_date: '2026-08-01',
-    subtotal: 300,
-    tax_total: 30,
-    total: 330,
     notes: 'Thanks for your business',
-  });
-  expect(invoiceARes.status).toBe(201);
+    lines: [
+      { description: 'Consulting services', quantity: 2, unit_price: 100, tax_rate: 10 },
+      { description: 'On-site support', quantity: 1, unit_price: 100, tax_rate: 10 },
+    ],
+  }).expect(200);
   invoiceAId = invoiceARes.body.id;
 
-  const linesRes = await auth(request(app).post('/api/invoice_lines')).send([
-    {
-      invoice_id: invoiceAId,
-      description: 'Consulting services',
-      quantity: 2,
-      unit_price: 100,
-      tax_rate: 10,
-      line_total: 220,
-      sort_order: 0,
-    },
-    {
-      invoice_id: invoiceAId,
-      description: 'On-site support',
-      quantity: 1,
-      unit_price: 100,
-      tax_rate: 10,
-      line_total: 110,
-      sort_order: 1,
-    },
-  ]);
-  expect(linesRes.status).toBe(201);
-
-  const invoiceBRes = await auth(request(app).post('/api/invoices')).send({
+  const invoiceBRes = await saveDraft(app, token, {
     invoice_number: INVOICE_B_NUMBER,
     client_id: clientId,
-    issue_date: '2026-07-05',
-    due_date: '2026-08-05',
-    subtotal: 50,
-    tax_total: 5,
-    total: 55,
-  });
-  expect(invoiceBRes.status).toBe(201);
+    lines: [{ description: 'Small job', quantity: 1, unit_price: 50, tax_rate: 10 }],
+  }).expect(200);
   invoiceBId = invoiceBRes.body.id;
-
-  const lineBRes = await auth(request(app).post('/api/invoice_lines')).send({
-    invoice_id: invoiceBId,
-    description: 'Small job',
-    quantity: 1,
-    unit_price: 50,
-    tax_rate: 10,
-    line_total: 55,
-    sort_order: 0,
-  });
-  expect(lineBRes.status).toBe(201);
 });
 
 describe('POST /api/functions/generate-invoice-pdf', () => {

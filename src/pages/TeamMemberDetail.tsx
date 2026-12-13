@@ -8,13 +8,13 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Separator } from "@/components/ui/separator";
 import { ArrowLeft, Mail, Phone, MapPin, Calendar, Building, Briefcase, Clock, AlertCircle, Edit, Key } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { format } from "date-fns";
 import EditProfileDialog from "@/components/EditProfileDialog";
 import TeamMemberHistory from "@/components/TeamMemberHistory";
 import TeamMemberActivity from "@/components/TeamMemberActivity";
+import { useWorkspace } from '@/hooks/useWorkspace';
 
 interface Profile {
   id: string;
@@ -44,7 +44,7 @@ const TeamMemberDetail = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { canWrite, role } = usePermissions();
+  const { canWrite, isOwner } = usePermissions();
   const { toast } = useToast();
   
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -53,7 +53,7 @@ const TeamMemberDetail = () => {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [apiKeys, setApiKeys] = useState<any[]>([]);
 
-  const isOwner = role?.name === 'owner';
+  const {back} = useWorkspace(profile?.full_name || profile?.email);
   const canManageTeam = canWrite('team');
   const isSelf = user?.id === id;
 
@@ -79,12 +79,10 @@ const TeamMemberDetail = () => {
         .eq('user_id', id)
         .single();
 
-      if (roleData?.roles) {
-        setMemberRole(roleData.roles as unknown as Role);
-      }
+      setMemberRole(roleData?.roles ? roleData.roles as unknown as Role : null);
 
-      // Fetch API keys if owner or self
-      if (isOwner || isSelf) {
+      // Only workspace owners can view API keys.
+      if (isOwner) {
         const { data: keysData } = await supabase
           .from('api_keys')
           .select('id, name, key_prefix, is_active, last_used_at, created_at, expires_at')
@@ -94,6 +92,7 @@ const TeamMemberDetail = () => {
         setApiKeys(keysData || []);
       }
     } catch (error: any) {
+      setProfile(null);
       toast({
         title: "Error",
         description: error.message,
@@ -106,7 +105,7 @@ const TeamMemberDetail = () => {
 
   useEffect(() => {
     fetchData();
-  }, [id, user]);
+  }, [id, user, isOwner]);
 
   const getRoleBadgeVariant = (roleName: string) => {
     switch (roleName) {
@@ -135,7 +134,7 @@ const TeamMemberDetail = () => {
       <div className="flex flex-col items-center justify-center h-64 gap-4">
         <AlertCircle className="h-12 w-12 text-muted-foreground" />
         <p className="text-muted-foreground">Team member not found</p>
-        <Button variant="outline" onClick={() => navigate('/team')}>
+        <Button variant="outline" onClick={() => navigate(back)}>
           <ArrowLeft className="mr-2 h-4 w-4" /> Back to Team
         </Button>
       </div>
@@ -147,7 +146,7 @@ const TeamMemberDetail = () => {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-4">
-          <Button variant="ghost" size="icon" onClick={() => navigate('/team')}>
+          <Button aria-label="Back to team" variant="ghost" size="icon" onClick={() => navigate(back)}>
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="flex items-center gap-4">
@@ -178,7 +177,7 @@ const TeamMemberDetail = () => {
             </div>
           </div>
         </div>
-        {(canManageTeam || isSelf) && (
+        {canManageTeam && (isSelf || memberRole?.id!=='role-owner') && (
           <Button onClick={() => setEditDialogOpen(true)}>
             <Edit className="mr-2 h-4 w-4" /> Edit Profile
           </Button>
@@ -191,7 +190,7 @@ const TeamMemberDetail = () => {
           <TabsTrigger value="details">Details</TabsTrigger>
           <TabsTrigger value="activity">Activity</TabsTrigger>
           <TabsTrigger value="history">History</TabsTrigger>
-          {(isOwner || isSelf) && <TabsTrigger value="api-keys">API Keys</TabsTrigger>}
+          {isOwner && <TabsTrigger value="api-keys">API Keys</TabsTrigger>}
         </TabsList>
 
         <TabsContent value="overview" className="space-y-4">
@@ -330,7 +329,7 @@ const TeamMemberDetail = () => {
           <TeamMemberHistory profileId={id!} />
         </TabsContent>
 
-        {(isOwner || isSelf) && (
+        {isOwner && (
           <TabsContent value="api-keys" className="space-y-4">
             <Card>
               <CardHeader>
@@ -373,6 +372,7 @@ const TeamMemberDetail = () => {
       </Tabs>
 
       <EditProfileDialog
+        key={profile.id}
         open={editDialogOpen}
         onOpenChange={setEditDialogOpen}
         profile={profile}

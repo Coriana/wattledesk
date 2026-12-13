@@ -1,20 +1,15 @@
-import { useState, useEffect } from 'react';
+import { downloadCsv } from '@/lib/csv';
+import { useCallback, useState, useEffect } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { supabase } from '@/integrations/supabase/client';
-import { format, startOfYear, endOfYear } from 'date-fns';
+import { useBranding } from '@/contexts/BrandingContext';
+import { useReportRange } from '@/hooks/useReportRange';
 import { Link } from 'react-router-dom';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-import { Download } from 'lucide-react';
-import { useBranding } from '@/contexts/BrandingContext';
-import { downloadCsv } from '@/lib/csv';
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
 
 interface ClientRevenue {
   client_id: string;
@@ -25,14 +20,15 @@ interface ClientRevenue {
   outstanding: number;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export default function RevenueByClientReport() {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<ClientRevenue[]>([]);
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(endOfYear(new Date()), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const { formatCurrency } = useBranding();
 
-  const fetchReport = async () => {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
     
     const { data: invoices, error } = await supabase
@@ -40,7 +36,7 @@ export default function RevenueByClientReport() {
       .select('id, total, amount_paid, status, issue_date, client_id, clients(id, name)')
       .gte('issue_date', startDate)
       .lte('issue_date', endDate)
-      .not('status', 'in', '("void","draft")');
+      .in('status',['sent','overdue','partially_paid','paid','written_off']);
 
     if (error) {
       console.error('Error fetching invoices:', error);
@@ -52,7 +48,7 @@ export default function RevenueByClientReport() {
 
     invoices?.forEach(inv => {
       const clientId = inv.client_id;
-      const clientName = (inv.clients as any)?.name || 'Unknown';
+      const clientName = inv.clients?.name || 'Unknown';
       
       if (!clientMap.has(clientId)) {
         clientMap.set(clientId, {
@@ -69,23 +65,25 @@ export default function RevenueByClientReport() {
       entry.invoice_count++;
       entry.total_revenue += Number(inv.total) || 0;
       entry.paid_amount += Number(inv.amount_paid) || 0;
-      entry.outstanding += (Number(inv.total) || 0) - (Number(inv.amount_paid) || 0);
+      if (['sent','overdue','partially_paid'].includes(inv.status)) entry.outstanding += Math.max(0,inv.total-inv.amount_paid);
     });
 
     const sorted = Array.from(clientMap.values()).sort((a, b) => b.total_revenue - a.total_revenue);
     setData(sorted);
     setLoading(false);
-  };
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const totalRevenue = data.reduce((sum, c) => sum + c.total_revenue, 0);
   const chartData = data.slice(0, 10).map(c => ({
     name: c.client_name.length > 15 ? c.client_name.substring(0, 15) + '...' : c.client_name,
     revenue: c.total_revenue,
   }));
+
+  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
 
   function handleExportCsv() {
     const headers = ['Client', 'Invoices', 'Total Revenue', 'Paid', 'Outstanding', '% of Total'];
@@ -112,10 +110,9 @@ export default function RevenueByClientReport() {
     downloadCsv(`revenue-by-client-${startDate}-to-${endDate}.csv`, headers, rows);
   }
 
-  if (loading) return <div className="text-muted-foreground">Loading report...</div>;
-
   return (
     <div className="space-y-6">
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
       <Card>
         <CardHeader>
           <CardTitle>Date Range</CardTitle>
@@ -123,18 +120,14 @@ export default function RevenueByClientReport() {
         <CardContent>
           <div className="flex gap-4 items-end flex-wrap">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start" type="date" value={startDate} onChange={e => setStartDate(e.target.value)} />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end" type="date" value={endDate} onChange={e => setEndDate(e.target.value)} />
             </div>
             <Button onClick={fetchReport}>Generate Report</Button>
-            <Button variant="outline" onClick={handleExportCsv} disabled={data.length === 0}>
-              <Download className="h-4 w-4 mr-2" />
-              Export CSV
-            </Button>
           </div>
         </CardContent>
       </Card>
@@ -150,13 +143,7 @@ export default function RevenueByClientReport() {
                 <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                 <XAxis type="number" tickFormatter={(v) => formatCurrency(v)} tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
                 <YAxis type="category" dataKey="name" width={120} tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
-                <Tooltip
-                  formatter={(v: number) => formatCurrency(v)}
-                  cursor={{ fill: 'hsl(var(--muted))' }}
-                  contentStyle={{ backgroundColor: 'hsl(var(--popover))', border: '1px solid hsl(var(--border))', borderRadius: '0.5rem' }}
-                  labelStyle={{ color: 'hsl(var(--popover-foreground))' }}
-                  itemStyle={{ color: 'hsl(var(--popover-foreground))' }}
-                />
+                <Tooltip cursor={{ fill: 'hsl(var(--muted))' }} contentStyle={{ backgroundColor: 'hsl(var(--popover))', borderColor: 'hsl(var(--border))' }} labelStyle={{ color: 'hsl(var(--popover-foreground))' }} itemStyle={{ color: 'hsl(var(--popover-foreground))' }} formatter={(v: number) => formatCurrency(v)} />
                 <Bar dataKey="revenue" fill="hsl(var(--primary))" />
               </BarChart>
             </ResponsiveContainer>

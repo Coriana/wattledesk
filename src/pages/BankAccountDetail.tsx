@@ -1,5 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
+import { useParams, useNavigate, Link, useSearchParams } from 'react-router-dom';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { useBranding } from '@/contexts/BrandingContext';
+import { usePermissions } from '@/contexts/PermissionContext';
+import { workspace } from '@/lib/records';
+import type { StatementEntry } from '@/components/banking/ReconciliationPanel';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -29,12 +34,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useConfirm } from '@/components/ConfirmDialog';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { useToast } from '@/hooks/use-toast';
-import { useBranding } from '@/contexts/BrandingContext';
-import { uuid } from '@/lib/utils';
 import { PermissionGate } from '@/components/PermissionGate';
 import { format } from 'date-fns';
+import { parseDateOnly } from '@/lib/dates';
 import { 
   ArrowLeft, 
   Upload, 
@@ -72,17 +86,8 @@ interface BankTransaction {
   is_reconciled: boolean;
   matched_payment_id: string | null;
   matched_purchase_id: string | null;
-  matched_payment?: {
-    invoice: {
-      invoice_number: string;
-      client: { name: string } | null;
-    } | null;
-  } | null;
-  matched_purchase?: {
-    description: string;
-    vendor: { name: string } | null;
-    vendor_name: string | null;
-  } | null;
+  invoice_number?: string;
+  purchase?: string;
 }
 
 interface ParsedRow {
@@ -97,11 +102,14 @@ export default function BankAccountDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { toast } = useToast();
-  const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const { formatCurrency } = useBranding();
 
   const [account, setAccount] = useState<BankAccount | null>(null);
+  const [params,setParams] = useSearchParams();
+  const [candidates,setCandidates] = useState<StatementEntry[]>([]);
+  const { canWrite } = usePermissions();
+  const { formatCurrency } = useBranding();
+  useWorkspace(account?.name);
   const [transactions, setTransactions] = useState<BankTransaction[]>([]);
   const [loading, setLoading] = useState(true);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -150,23 +158,14 @@ export default function BankAccountDetail() {
     try {
       const [accountRes, transactionsRes] = await Promise.all([
         supabase.from('bank_accounts').select('*').eq('id', id).single(),
-        supabase
-          .from('bank_transactions')
-          .select(`
-            *,
-            matched_payment:payments(invoice:invoices(invoice_number, client:clients(name))),
-            matched_purchase:purchases(description, vendor_name, vendor:vendors(name))
-          `)
-          .eq('bank_account_id', id)
-          .order('date', { ascending: false })
-          .order('created_at', { ascending: false }),
+        workspace<{transactions:BankTransaction[];candidates:StatementEntry[]}>('statement',{id}),
       ]);
 
       if (accountRes.error) throw accountRes.error;
-      if (transactionsRes.error) throw transactionsRes.error;
 
       setAccount(accountRes.data);
-      setTransactions(transactionsRes.data || []);
+      setTransactions(transactionsRes.transactions);
+      setCandidates(transactionsRes.candidates);
       setEditForm({
         name: accountRes.data.name,
         bank_name: accountRes.data.bank_name || '',
@@ -220,12 +219,6 @@ export default function BankAccountDetail() {
 
   const handleDeleteAccount = async () => {
     if (!id) return;
-    if (!(await confirm({
-      title: 'Delete bank account?',
-      description: 'This will permanently delete this bank account and all its transactions.',
-      confirmLabel: 'Delete',
-      destructive: true,
-    }))) return;
     try {
       const { error } = await supabase.from('bank_accounts').delete().eq('id', id);
       if (error) throw error;
@@ -250,11 +243,12 @@ export default function BankAccountDetail() {
       const lines = text.split('\n').filter(line => line.trim());
       const parsed = lines.map(line => {
         // Handle CSV with quoted fields
-        const regex = /(?:^|,)(?:"([^"]*(?:""[^"]*)*)"|([^,]*))/g;
+        const regex = /,(?:"((?:[^"]|"")*)"|([^,]*))/g;
         const fields: string[] = [];
+        const input = ','+line;
         let match;
-        while ((match = regex.exec(line)) !== null) {
-          fields.push((match[1] || match[2] || '').trim());
+        while ((match = regex.exec(input)) !== null) {
+          fields.push((match[1] ?? match[2] ?? '').replaceAll('""','"').trim());
         }
         return fields;
       });
@@ -294,12 +288,13 @@ export default function BankAccountDetail() {
         const creditVal = creditIdx >= 0 ? parseFloat(row[creditIdx]?.replace(/[^0-9.-]/g, '') || '0') : 0;
         
         // Credits are positive (money in), debits are negative (money out)
-        amount = creditVal - debitVal;
+        amount = Math.abs(creditVal) - Math.abs(debitVal);
       }
 
       const dateForDb = formatDateForDb(row[dateIdx]);
       const signature = `${dateForDb}|${row[descIdx].toLowerCase().trim()}|${amount}`;
       const isDuplicate = existingSignatures.has(signature);
+      existingSignatures.add(signature);
       
       parsed.push({
         date: row[dateIdx],
@@ -318,68 +313,10 @@ export default function BankAccountDetail() {
     setSaving(true);
 
     try {
-      const batchId = uuid();
-      
-      // Handle duplicates based on selected action
-      const duplicates = parsedTransactions.filter(t => t.isDuplicate);
-      const nonDuplicates = parsedTransactions.filter(t => !t.isDuplicate);
-      
-      let transactionsToInsert: any[] = [];
-      let deletedCount = 0;
-
-      if (duplicateAction === 'skip') {
-        // Only import non-duplicates
-        transactionsToInsert = nonDuplicates;
-      } else if (duplicateAction === 'overwrite') {
-        // Delete existing duplicates first, then import all
-        if (duplicates.length > 0) {
-          for (const dup of duplicates) {
-            const dateForDb = formatDateForDb(dup.date);
-            const { error } = await supabase
-              .from('bank_transactions')
-              .delete()
-              .eq('bank_account_id', id)
-              .eq('date', dateForDb)
-              .ilike('description', dup.description.trim())
-              .eq('amount', dup.amount);
-            
-            if (error) throw error;
-            deletedCount++;
-          }
-        }
-        transactionsToInsert = parsedTransactions;
-      } else {
-        // Import all including duplicates (will create new entries)
-        transactionsToInsert = parsedTransactions;
-      }
-
-      if (transactionsToInsert.length === 0) {
-        toast({ title: 'No transactions to import', description: 'All transactions were skipped.', variant: 'destructive' });
-        setSaving(false);
-        return;
-      }
-
-      const insertData = transactionsToInsert.map((t) => ({
-        bank_account_id: id,
-        date: formatDateForDb(t.date),
-        description: t.description,
-        amount: t.amount,
-        balance_after: t.balance,
-        import_batch_id: batchId,
-        imported_at: new Date().toISOString(),
-      }));
-
-      const { error } = await supabase.from('bank_transactions').insert(insertData);
-      if (error) throw error;
-
-      let message = `Imported ${transactionsToInsert.length} transactions`;
-      if (duplicateAction === 'skip' && duplicates.length > 0) {
-        message += ` (${duplicates.length} duplicates skipped)`;
-      } else if (duplicateAction === 'overwrite' && deletedCount > 0) {
-        message += ` (${deletedCount} duplicates replaced)`;
-      }
-      
-      toast({ title: message });
+      const result = await workspace<{imported:number;replaced:number;skipped:number}>('statement-import',{
+        id,duplicates:duplicateAction,rows:parsedTransactions.map(t=>({...t,date:formatDateForDb(t.date)})),
+      });
+      toast({ title: `Imported ${result.imported} transactions`, description:`${result.skipped} skipped · ${result.replaced} replaced` });
       setImportDialogOpen(false);
       resetImportState();
       fetchData();
@@ -395,7 +332,10 @@ export default function BankAccountDetail() {
   };
 
   const handleAddManualTransaction = async () => {
-    if (!id || !manualTransaction.description || !manualTransaction.amount) return;
+    if (!id || !manualTransaction.description.trim() || !manualTransaction.date || !(Number(manualTransaction.amount)>0)) {
+      toast({title:'Enter a date, description and positive amount.', variant:'destructive'});
+      return;
+    }
     setSaving(true);
 
     try {
@@ -476,12 +416,6 @@ export default function BankAccountDetail() {
   };
 
   const handleDeleteTransaction = async (transactionId: string) => {
-    if (!(await confirm({
-      title: 'Delete transaction?',
-      description: 'This will permanently delete this transaction.',
-      confirmLabel: 'Delete',
-      destructive: true,
-    }))) return;
     try {
       const { error } = await supabase.from('bank_transactions').delete().eq('id', transactionId);
       if (error) throw error;
@@ -498,15 +432,11 @@ export default function BankAccountDetail() {
 
   const toggleReconciled = async (transaction: BankTransaction) => {
     try {
-      const { error } = await supabase
-        .from('bank_transactions')
-        .update({
-          is_reconciled: !transaction.is_reconciled,
-          reconciled_at: !transaction.is_reconciled ? new Date().toISOString() : null,
-        })
-        .eq('id', transaction.id);
-
-      if (error) throw error;
+      if (!transaction.is_reconciled) {
+        setParams({tab:'reconcile'});
+        return;
+      }
+      await workspace('reconcile',{id:transaction.id,undo:true});
       fetchData();
     } catch (error: any) {
       toast({
@@ -542,16 +472,14 @@ export default function BankAccountDetail() {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center gap-4">
-        <Link to="/banking">
-          <Button variant="ghost" size="icon">
+      <div className="flex flex-wrap items-center gap-4">
+        <Link to="/banking" aria-label="Back to banking" className="p-2">
             <ArrowLeft className="h-5 w-5" />
-          </Button>
         </Link>
-        <div className="flex-1">
-          <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1 basis-52">
+          <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-3xl font-bold tracking-tight">{account.name}</h1>
-            {account.is_default && <Badge variant="secondary">Default</Badge>}
+            {!!account.is_default && <Badge variant="secondary">Default</Badge>}
             {!account.is_active && <Badge variant="outline">Inactive</Badge>}
           </div>
           {account.bank_name && (
@@ -575,14 +503,14 @@ export default function BankAccountDetail() {
       </div>
 
       {/* Summary Cards */}
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium">Current Balance</CardTitle>
           </CardHeader>
           <CardContent>
-            <p className={`text-2xl font-bold ${Number(account.current_balance) >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-              {formatCurrency(Number(account.current_balance))}
+            <p className={`text-2xl font-bold ${Number(account.current_balance) >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+              {formatCurrency(account.current_balance)}
             </p>
           </CardContent>
         </Card>
@@ -592,19 +520,19 @@ export default function BankAccountDetail() {
           </CardHeader>
           <CardContent>
             <p className="text-2xl font-bold">
-              {formatCurrency(Number(account.opening_balance))}
+              {formatCurrency(account.opening_balance)}
             </p>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 text-green-600 dark:text-green-400" />
+              <CheckCircle2 className="h-4 w-4 text-green-600" />
               Reconciled
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <p className="text-2xl font-bold text-green-600 dark:text-green-400">{reconciledCount}</p>
+            <p className="text-2xl font-bold text-green-600">{reconciledCount}</p>
           </CardContent>
         </Card>
         <Card>
@@ -621,7 +549,7 @@ export default function BankAccountDetail() {
       </div>
 
       {/* Tabs for Transactions and Reconciliation */}
-      <Tabs defaultValue="transactions">
+      <Tabs value={params.get('tab') || 'transactions'} onValueChange={tab=>setParams({tab},{replace:true})}>
         <TabsList>
           <TabsTrigger value="transactions">All Transactions</TabsTrigger>
           <TabsTrigger value="reconcile">
@@ -660,36 +588,29 @@ export default function BankAccountDetail() {
                       <TableRow key={transaction.id} className={transaction.is_reconciled ? 'bg-muted/30' : ''}>
                         <TableCell>
                           <button
+                            aria-label={transaction.is_reconciled?'Undo reconciliation':'Review matches'}
+                            disabled={!canWrite('banking')}
                             onClick={() => toggleReconciled(transaction)}
                             className="hover:opacity-80"
                           >
                             {transaction.is_reconciled ? (
-                              <CheckCircle2 className="h-5 w-5 text-green-600 dark:text-green-400" />
+                              <CheckCircle2 className="h-5 w-5 text-green-600" />
                             ) : (
                               <Circle className="h-5 w-5 text-muted-foreground" />
                             )}
                           </button>
                         </TableCell>
-                        <TableCell>{format(new Date(transaction.date), 'dd/MM/yyyy')}</TableCell>
+                        <TableCell>{format(parseDateOnly(transaction.date.slice(0, 10)), 'dd/MM/yyyy')}</TableCell>
                         <TableCell className="max-w-xs truncate">{transaction.description}</TableCell>
                         <TableCell>
-                          {transaction.is_reconciled && transaction.matched_payment?.invoice ? (
-                            <span className="text-green-600 dark:text-green-400 font-medium">
-                              {transaction.matched_payment.invoice.invoice_number}
-                              {transaction.matched_payment.invoice.client && (
-                                <span className="text-muted-foreground font-normal"> - {transaction.matched_payment.invoice.client.name}</span>
-                              )}
-                            </span>
-                          ) : transaction.is_reconciled && transaction.matched_purchase ? (
-                            <span className="text-red-600 dark:text-red-400 font-medium">
-                              {transaction.matched_purchase.vendor?.name || transaction.matched_purchase.vendor_name || transaction.matched_purchase.description}
-                            </span>
+                          {transaction.is_reconciled && (transaction.invoice_number || transaction.purchase) ? (
+                            <span className="font-medium text-success">{transaction.invoice_number || transaction.purchase}</span>
                           ) : (
                             transaction.reference || '-'
                           )}
                         </TableCell>
                         <TableCell className="text-right">
-                          <span className={`flex items-center justify-end gap-1 ${transaction.amount >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
+                          <span className={`flex items-center justify-end gap-1 ${transaction.amount >= 0 ? 'text-green-600' : 'text-red-600'}`}>
                             {transaction.amount >= 0 ? (
                               <TrendingUp className="h-3 w-3" />
                             ) : (
@@ -700,19 +621,32 @@ export default function BankAccountDetail() {
                         </TableCell>
                         <TableCell className="text-right">
                           {transaction.balance_after != null
-                            ? formatCurrency(Number(transaction.balance_after))
+                              ? formatCurrency(transaction.balance_after)
                             : '-'}
                         </TableCell>
                         <TableCell>
                           <PermissionGate resource="banking" action="write">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="h-8 w-8 text-muted-foreground hover:text-destructive"
-                              onClick={() => handleDeleteTransaction(transaction.id)}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                            </Button>
+                            <AlertDialog>
+                              <AlertDialogTrigger asChild>
+                                <Button aria-label="Delete transaction" disabled={!!transaction.is_reconciled} variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-destructive">
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
+                              </AlertDialogTrigger>
+                              <AlertDialogContent>
+                                <AlertDialogHeader>
+                                  <AlertDialogTitle>Delete transaction?</AlertDialogTitle>
+                                  <AlertDialogDescription>
+                                    This will permanently delete this transaction.
+                                  </AlertDialogDescription>
+                                </AlertDialogHeader>
+                                <AlertDialogFooter>
+                                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                  <AlertDialogAction onClick={() => handleDeleteTransaction(transaction.id)}>
+                                    Delete
+                                  </AlertDialogAction>
+                                </AlertDialogFooter>
+                              </AlertDialogContent>
+                            </AlertDialog>
                           </PermissionGate>
                         </TableCell>
                       </TableRow>
@@ -726,7 +660,8 @@ export default function BankAccountDetail() {
 
         <TabsContent value="reconcile" className="mt-4">
           <ReconciliationPanel 
-            bankAccountId={id!} 
+            transactions={transactions.filter(t=>!t.is_reconciled)}
+            candidates={candidates}
             onReconciled={fetchData}
           />
         </TabsContent>
@@ -777,10 +712,26 @@ export default function BankAccountDetail() {
               <Button onClick={handleUpdateAccount} disabled={saving} className="flex-1">
                 {saving ? 'Saving...' : 'Save Changes'}
               </Button>
-              <Button variant="destructive" onClick={handleDeleteAccount}>
-                <Trash2 className="h-4 w-4 mr-2" />
-                Delete
-              </Button>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button variant="destructive">
+                    <Trash2 className="h-4 w-4 mr-2" />
+                    Delete
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Delete bank account?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      This will permanently delete this bank account and all its transactions.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={handleDeleteAccount}>Delete</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </div>
           </div>
         </DialogContent>
@@ -820,6 +771,7 @@ export default function BankAccountDetail() {
                   Export transactions from your bank and upload the CSV file
                 </p>
                 <Input
+                  aria-label="Statement CSV"
                   ref={fileInputRef}
                   type="file"
                   accept=".csv"
@@ -844,7 +796,7 @@ export default function BankAccountDetail() {
                 <div className="space-y-2">
                   <Label>Date Column</Label>
                   <Select value={columnMapping.date} onValueChange={(v) => setColumnMapping({ ...columnMapping, date: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger aria-label="Date column"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {csvData[0]?.map((col, idx) => (
                         <SelectItem key={idx} value={String(idx)}>Column {idx + 1}: {col}</SelectItem>
@@ -855,7 +807,7 @@ export default function BankAccountDetail() {
                 <div className="space-y-2">
                   <Label>Description Column</Label>
                   <Select value={columnMapping.description} onValueChange={(v) => setColumnMapping({ ...columnMapping, description: v })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger aria-label="Description column"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {csvData[0]?.map((col, idx) => (
                         <SelectItem key={idx} value={String(idx)}>Column {idx + 1}: {col}</SelectItem>
@@ -895,7 +847,7 @@ export default function BankAccountDetail() {
                   <div className="space-y-2">
                     <Label>Amount Column</Label>
                     <Select value={columnMapping.amount} onValueChange={(v) => setColumnMapping({ ...columnMapping, amount: v })}>
-                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectTrigger aria-label="Amount column"><SelectValue /></SelectTrigger>
                       <SelectContent>
                         {csvData[0]?.map((col, idx) => (
                           <SelectItem key={idx} value={String(idx)}>Column {idx + 1}: {col}</SelectItem>
@@ -911,7 +863,7 @@ export default function BankAccountDetail() {
                     <div className="space-y-2">
                       <Label>Debit Column (money out)</Label>
                       <Select value={columnMapping.debit} onValueChange={(v) => setColumnMapping({ ...columnMapping, debit: v })}>
-                        <SelectTrigger><SelectValue placeholder="Select column" /></SelectTrigger>
+                        <SelectTrigger aria-label="Debit column"><SelectValue placeholder="Select column" /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__none__">Not mapped</SelectItem>
                           {csvData[0]?.map((col, idx) => (
@@ -923,7 +875,7 @@ export default function BankAccountDetail() {
                     <div className="space-y-2">
                       <Label>Credit Column (money in)</Label>
                       <Select value={columnMapping.credit} onValueChange={(v) => setColumnMapping({ ...columnMapping, credit: v })}>
-                        <SelectTrigger><SelectValue placeholder="Select column" /></SelectTrigger>
+                        <SelectTrigger aria-label="Credit column"><SelectValue placeholder="Select column" /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="__none__">Not mapped</SelectItem>
                           {csvData[0]?.map((col, idx) => (
@@ -939,7 +891,7 @@ export default function BankAccountDetail() {
               <div className="space-y-2">
                 <Label>Balance Column (optional)</Label>
                 <Select value={columnMapping.balance} onValueChange={(v) => setColumnMapping({ ...columnMapping, balance: v })}>
-                  <SelectTrigger><SelectValue placeholder="Not mapped" /></SelectTrigger>
+                  <SelectTrigger aria-label="Balance column"><SelectValue placeholder="Not mapped" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__none__">Not mapped</SelectItem>
                     {csvData[0]?.map((col, idx) => (
@@ -968,20 +920,20 @@ export default function BankAccountDetail() {
                       <p className="text-sm text-muted-foreground">
                         {parsedTransactions.length} transactions found
                         {duplicateCount > 0 && (
-                          <span className="text-amber-600 dark:text-amber-400 ml-1">
+                          <span className="text-amber-600 ml-1">
                             ({duplicateCount} potential duplicates)
                           </span>
                         )}
                       </p>
                     </div>
                     {duplicateCount > 0 && (
-                      <div className="flex items-center gap-3 p-3 bg-amber-50 dark:bg-amber-950 border border-amber-200 dark:border-amber-800 rounded-lg">
-                        <AlertTriangle className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <div className="flex items-center gap-3 p-3 bg-amber-50 border border-amber-200 rounded-lg">
+                        <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0" />
                         <div className="flex-1">
-                          <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                          <p className="text-sm font-medium text-amber-900">
                             {duplicateCount} duplicate transactions detected
                           </p>
-                          <p className="text-xs text-amber-700 dark:text-amber-400">
+                          <p className="text-xs text-amber-700">
                             These match existing transactions by date, description, and amount.
                           </p>
                         </div>
@@ -994,7 +946,7 @@ export default function BankAccountDetail() {
                               onChange={() => setDuplicateAction('skip')}
                               className="h-4 w-4"
                             />
-                            <span className="text-sm text-amber-900 dark:text-amber-200">Skip duplicates</span>
+                            <span className="text-sm text-amber-900">Skip duplicates</span>
                           </label>
                           <label className="flex items-center gap-2 cursor-pointer">
                             <input
@@ -1004,7 +956,7 @@ export default function BankAccountDetail() {
                               onChange={() => setDuplicateAction('overwrite')}
                               className="h-4 w-4"
                             />
-                            <span className="text-sm text-amber-900 dark:text-amber-200">Overwrite duplicates</span>
+                            <span className="text-sm text-amber-900">Overwrite duplicates</span>
                           </label>
                           <label className="flex items-center gap-2 cursor-pointer">
                             <input
@@ -1014,7 +966,7 @@ export default function BankAccountDetail() {
                               onChange={() => setDuplicateAction('import')}
                               className="h-4 w-4"
                             />
-                            <span className="text-sm text-amber-900 dark:text-amber-200">Import all anyway</span>
+                            <span className="text-sm text-amber-900">Import all anyway</span>
                           </label>
                         </div>
                       </div>
@@ -1035,20 +987,20 @@ export default function BankAccountDetail() {
                   </TableHeader>
                   <TableBody>
                     {parsedTransactions.slice(0, 50).map((t, idx) => (
-                      <TableRow key={idx} className={t.isDuplicate ? 'bg-amber-50/50 dark:bg-amber-950/50' : ''}>
+                      <TableRow key={idx} className={t.isDuplicate ? 'bg-amber-50/50' : ''}>
                         <TableCell>
                           {t.isDuplicate ? (
-                            <AlertTriangle className="h-4 w-4 text-amber-500 dark:text-amber-400" />
+                            <AlertTriangle className="h-4 w-4 text-amber-500" />
                           ) : (
-                            <Check className="h-4 w-4 text-green-500 dark:text-green-400" />
+                            <Check className="h-4 w-4 text-green-500" />
                           )}
                         </TableCell>
                         <TableCell>{t.date}</TableCell>
                         <TableCell className="max-w-xs truncate">{t.description}</TableCell>
-                        <TableCell className={`text-right ${t.amount >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                          {formatCurrency(Math.abs(t.amount))}
+                        <TableCell className={`text-right ${t.amount >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                          ${Math.abs(t.amount).toFixed(2)}
                         </TableCell>
-                        <TableCell className="text-right">{t.balance != null ? formatCurrency(t.balance) : '-'}</TableCell>
+                        <TableCell className="text-right">{t.balance != null ? `$${t.balance.toFixed(2)}` : '-'}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -1102,7 +1054,7 @@ export default function BankAccountDetail() {
                 placeholder="e.g. Invoice number, check number"
               />
             </div>
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="tx-amount">Amount</Label>
                 <Input

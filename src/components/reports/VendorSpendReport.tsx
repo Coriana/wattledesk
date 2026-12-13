@@ -1,21 +1,16 @@
-import { useEffect, useState } from 'react';
+import { downloadCsv } from '@/lib/csv';
+import { useCallback, useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { format, startOfYear } from 'date-fns';
-import { Link } from 'react-router-dom';
-import { Bar, BarChart, ResponsiveContainer, XAxis, YAxis, Tooltip } from 'recharts';
-import { ChartContainer, ChartTooltipContent } from '@/components/ui/chart';
-import { Download } from 'lucide-react';
 import { useBranding } from '@/contexts/BrandingContext';
-import { downloadCsv } from '@/lib/csv';
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
+import { useReportRange } from '@/hooks/useReportRange';
+import { Link } from 'react-router-dom';
+import { Bar, BarChart, XAxis, YAxis, Tooltip } from 'recharts';
+import { ChartContainer, ChartTooltipContent } from '@/components/ui/chart';
 
 interface VendorSpend {
   id: string | null;
@@ -25,15 +20,17 @@ interface VendorSpend {
   percentage: number;
 }
 
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
 export default function VendorSpendReport() {
-  const [startDate, setStartDate] = useState(format(startOfYear(new Date()), 'yyyy-MM-dd'));
-  const [endDate, setEndDate] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const { startDate,endDate,setStartDate,setEndDate } = useReportRange();
   const [loading, setLoading] = useState(false);
   const [vendors, setVendors] = useState<VendorSpend[]>([]);
   const [totals, setTotals] = useState({ totalSpend: 0, vendorCount: 0, purchaseCount: 0 });
+
   const { formatCurrency } = useBranding();
 
-  async function fetchReport() {
+  const fetchReport = useCallback(async () => {
     setLoading(true);
 
     // Fetch purchases with vendor info
@@ -47,8 +44,8 @@ export default function VendorSpendReport() {
     const vendorMap = new Map<string, VendorSpend>();
 
     (purchases || []).forEach(purchase => {
-      const vendorId = purchase.vendor_id || 'no-vendor';
-      const vendorName = (purchase.vendors as any)?.name || purchase.vendor_name || 'Uncategorized';
+      const vendorName = purchase.vendors?.name || purchase.vendor_name || 'Uncategorized';
+      const vendorId = purchase.vendor_id || `unlisted:${vendorName}`;
       
       if (!vendorMap.has(vendorId)) {
         vendorMap.set(vendorId, {
@@ -78,15 +75,15 @@ export default function VendorSpendReport() {
     setVendors(vendorList);
     setTotals({
       totalSpend,
-      vendorCount: vendorList.filter(v => v.id !== null).length,
+      vendorCount: vendorList.length,
       purchaseCount: (purchases || []).length,
     });
     setLoading(false);
-  }
+  }, [startDate, endDate]);
 
   useEffect(() => {
     fetchReport();
-  }, []);
+  }, [fetchReport]);
 
   const chartData = vendors.slice(0, 10).map(v => ({
     name: v.name.length > 15 ? v.name.substring(0, 15) + '...' : v.name,
@@ -96,7 +93,7 @@ export default function VendorSpendReport() {
   const chartConfig = {
     spend: {
       label: 'Spend',
-      color: 'hsl(var(--chart-1))',
+      color: 'hsl(var(--primary))',
     },
   };
 
@@ -118,6 +115,7 @@ export default function VendorSpendReport() {
 
   return (
     <div className="space-y-6">
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
       <Card>
         <CardHeader>
           <CardTitle>Date Range</CardTitle>
@@ -125,16 +123,16 @@ export default function VendorSpendReport() {
         <CardContent>
           <div className="flex gap-4 items-end">
             <div className="space-y-2">
-              <Label>Start Date</Label>
-              <Input
+              <Label htmlFor="range-start">Start Date</Label>
+              <Input id="range-start"
                 type="date"
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
               />
             </div>
             <div className="space-y-2">
-              <Label>End Date</Label>
-              <Input
+              <Label htmlFor="range-end">End Date</Label>
+              <Input id="range-end"
                 type="date"
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
@@ -142,10 +140,6 @@ export default function VendorSpendReport() {
             </div>
             <Button onClick={fetchReport} disabled={loading}>
               {loading ? 'Loading...' : 'Run Report'}
-            </Button>
-            <Button variant="outline" onClick={handleExportCsv} disabled={vendors.length === 0}>
-              <Download className="h-4 w-4 mr-2" />
-              Export CSV
             </Button>
           </div>
         </CardContent>
@@ -186,15 +180,13 @@ export default function VendorSpendReport() {
             <CardTitle>Top 10 Vendors by Spend</CardTitle>
           </CardHeader>
           <CardContent>
-            <ChartContainer config={chartConfig} className="h-[300px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} layout="vertical" margin={{ left: 20, right: 20 }}>
-                  <XAxis type="number" tickFormatter={(value) => formatCurrency(value)} tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
-                  <YAxis type="category" dataKey="name" width={120} tick={{ fill: 'hsl(var(--muted-foreground))' }} axisLine={{ stroke: 'hsl(var(--border))' }} tickLine={{ stroke: 'hsl(var(--border))' }} />
-                  <Tooltip cursor={{ fill: 'hsl(var(--muted))' }} content={<ChartTooltipContent />} />
-                  <Bar dataKey="spend" fill="var(--color-spend)" radius={4} />
-                </BarChart>
-              </ResponsiveContainer>
+            <ChartContainer config={chartConfig} className="aspect-auto h-[300px] w-full min-w-0">
+              <BarChart data={chartData} layout="vertical" margin={{right:30}}>
+                <XAxis type="number" tickFormatter={(value) => formatCurrency(value)} minTickGap={20} />
+                <YAxis type="category" dataKey="name" width={105} />
+                <Tooltip content={<ChartTooltipContent formatter={value=>formatCurrency(Number(value))} />} />
+                <Bar dataKey="spend" fill="var(--color-spend)" radius={4} maxBarSize={28} />
+              </BarChart>
             </ChartContainer>
           </CardContent>
         </Card>

@@ -15,23 +15,27 @@ COPY . .
 # Build frontend with API URL pointing to same origin (relative path)
 ENV VITE_API_URL=/api
 RUN npm run build
+RUN ./node_modules/.bin/tsc -p tsconfig.server.json --outDir build-server
 
 # Production stage
-FROM node:20-alpine
+FROM node:20-alpine AS runtime-deps
 
 WORKDIR /app
 
 # Copy package files
 COPY package*.json ./
 
-# Install production dependencies + tsx for running TypeScript
-RUN npm ci --omit=dev && npm install tsx
+# Keep runtime dependencies pinned to the same lockfile as the builder.
+RUN npm ci --omit=dev --no-audit --no-fund
+
+FROM runtime-deps
 
 # Copy built frontend from builder stage
 COPY --from=builder /app/dist ./dist
 
-# Copy server source files (tsx will compile on-the-fly)
-COPY server ./server
+# Keep compiled server files out of the public web root.
+COPY --from=builder /app/build-server ./server
+COPY server/db/*.sql ./server/db/
 
 # Create data directory (will be overwritten by volume mount)
 RUN mkdir -p /app/data /app/server/uploads
@@ -51,5 +55,7 @@ ENV DATABASE_PATH=/app/data/app.db
 # trusted origins). It intentionally has no default here - defaulting to
 # "*" would allow requests from any origin.
 
-# Start the server using tsx
-CMD ["npx", "tsx", "server/index.ts"]
+HEALTHCHECK --interval=20s --timeout=4s --start-period=5s --retries=3 \
+ CMD wget -q --spider "http://127.0.0.1:${API_PORT}/api/health" || exit 1
+
+CMD ["node", "server/index.js"]

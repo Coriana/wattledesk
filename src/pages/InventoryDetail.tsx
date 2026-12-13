@@ -10,7 +10,15 @@ import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { useToast } from '@/hooks/use-toast';
+import { useRecordMode } from '@/hooks/useWorkspace';
 import { useBranding } from '@/contexts/BrandingContext';
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
+import { Field } from '@/components/shared/Editor';
+import { Facts, RecordOverview } from '@/components/shared/RecordOverview';
+import { EmptyState, Metric } from '@/components/shared/Workspace';
+import { displayDate, humanize } from '@/lib/formatting';
+import { parseDateOnly } from '@/lib/dates';
+import { workspace } from '@/lib/records';
 import { ArrowLeft, Save, Upload, History, ChevronDown, ChevronUp, Package, ArrowDownCircle, ArrowUpCircle, RefreshCw } from 'lucide-react';
 import type { Tables } from '@/integrations/supabase/types';
 
@@ -50,7 +58,6 @@ export default function InventoryDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { formatCurrency } = useBranding();
   const isNew = id === 'new';
   const fileInputRef = useRef<HTMLInputElement>(null);
   
@@ -77,6 +84,21 @@ export default function InventoryDetail() {
     image_url: null as string | null,
   });
 
+  const mode = useRecordMode('inventory',item.name);
+  const { formatCurrency } = useBranding();
+  const [adjust,setAdjust] = useState(false);
+  const [delta,setDelta] = useState('');
+  const [reason,setReason] = useState('');
+  async function handleAdjust() {
+    setSaving(true);
+    try {
+      await workspace('adjust-stock',{id,quantity:Number(delta),notes:reason});
+      await Promise.all([fetchItem(),fetchMovements()]);
+      setAdjust(false);setDelta('');setReason('');
+      toast({title:'Stock adjusted'});
+    } catch(err) {toast({title:'Could not adjust stock',description:(err as Error).message,variant:'destructive'});}
+    finally {setSaving(false);}
+  }
   useEffect(() => {
     if (!isNew && id) {
       fetchItem();
@@ -120,7 +142,8 @@ export default function InventoryDetail() {
     }
     
     // Check if price change is significant (not just floating point noise)
-    const { isPriceChangeSignificant } = await import('@/hooks/useWeightedAverageCost');
+    const isPriceChangeSignificant = (old:number,next:number) =>
+      Math.abs(old-next)>=0.01 && (old===0 || Math.abs((old-next)/old)>=0.01);
     const unitCostChanged = isPriceChangeSignificant(originalPrices.unit_cost, item.unit_cost || 0);
     const salesPriceChanged = isPriceChangeSignificant(originalPrices.sales_price, item.sales_price || 0);
     const priceChanged = !isNew && (unitCostChanged || salesPriceChanged);
@@ -131,7 +154,7 @@ export default function InventoryDetail() {
       if (error) toast({ title: 'Error', description: error.message, variant: 'destructive' });
       else { toast({ title: 'Success', description: 'Item created' }); navigate(`/inventory/${data.id}`); }
     } else {
-      const { error } = await supabase.from('items').update(item).eq('id', id);
+      const { error } = await supabase.from('items').update({...item,current_stock:undefined}).eq('id', id);
       if (error) {
         toast({ title: 'Error', description: error.message, variant: 'destructive' });
       } else {
@@ -150,6 +173,7 @@ export default function InventoryDetail() {
           fetchPriceHistory();
         }
         toast({ title: 'Success', description: 'Item updated' });
+        mode.done();
       }
     }
     setSaving(false);
@@ -225,10 +249,10 @@ export default function InventoryDetail() {
 
   const getMovementIcon = (type: string) => {
     switch (type) {
-      case 'purchase': return <ArrowDownCircle className="h-4 w-4 text-green-500 dark:text-green-400" />;
-      case 'consume': return <ArrowUpCircle className="h-4 w-4 text-red-500 dark:text-red-400" />;
-      case 'adjust': return <RefreshCw className="h-4 w-4 text-blue-500 dark:text-blue-400" />;
-      case 'return': return <ArrowDownCircle className="h-4 w-4 text-amber-500 dark:text-amber-400" />;
+      case 'purchase': return <ArrowDownCircle className="h-4 w-4 text-green-500" />;
+      case 'consume': return <ArrowUpCircle className="h-4 w-4 text-red-500" />;
+      case 'adjust': return <RefreshCw className="h-4 w-4 text-blue-500" />;
+      case 'return': return <ArrowDownCircle className="h-4 w-4 text-amber-500" />;
       default: return <Package className="h-4 w-4 text-muted-foreground" />;
     }
   };
@@ -244,12 +268,43 @@ export default function InventoryDetail() {
   };
 
   if (loading) return <div className="text-muted-foreground">Loading...</div>;
+  if (mode.overview) return <RecordOverview back={mode.back} label="Inventory" title={item.name}
+    status={!item.is_active?'inactive':item.reorder_level>0 && item.current_stock<=item.reorder_level?'low_stock':'active'} edit={mode.writable?mode.edit:null}
+    actions={mode.writable && <Button variant="outline" onClick={()=>setAdjust(true)}>Adjust stock</Button>}>
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <Metric label="On hand" value={item.current_stock} note={`Reorder at ${item.reorder_level || 0}`} />
+      <Metric label="Stock value" value={formatCurrency(item.current_stock*item.unit_cost)} />
+      <Metric label="Unit cost" value={formatCurrency(item.unit_cost)} />
+      <Metric label="Sale price" value={formatCurrency(item.sales_price)} />
+    </div>
+    <div className="grid items-start gap-4 lg:grid-cols-[2fr_3fr]">
+      <Facts title="Item details" image={item.image_url} values={{SKU:item.sku,Category:item.category,Unit:item.unit,Description:item.description}} />
+      <section className="panel divide-y"><div className="panel-heading"><h2 className="section-title">Stock & price history</h2></div>
+        {!combinedHistory.length && <EmptyState title="No movements yet" />}
+        {combinedHistory.map(h=><div key={h.id} className="flex items-start gap-3 p-4">
+          <div className="flex-1"><p className="font-medium">{humanize(h.movementType || h.type)} · {displayDate(h.date)}</p>
+            {h.jobId && <Link to={`/jobs/${h.jobId}`} className="quiet-link">{h.jobName}</Link>}
+            <p className="text-muted-foreground">{h.reason || h.description}</p></div>
+          <span className="money">{h.type==='movement'?h.quantity:`${formatCurrency(h.oldCost)} → ${formatCurrency(h.newCost)}`}</span>
+        </div>)}
+      </section>
+    </div>
+    <Dialog open={adjust} onOpenChange={setAdjust}><DialogContent aria-describedby={undefined}>
+      <DialogTitle>Adjust stock</DialogTitle>
+      <form className="space-y-4" onSubmit={e=>{e.preventDefault();handleAdjust();}}>
+        <Field label="Change in quantity" id="delta" required type="number" step=".01" value={delta} onChange={e=>setDelta(e.target.value)} />
+        <p>On hand: {item.current_stock} → {item.current_stock+Number(delta)}</p>
+        <Field label="Reason" id="reason" required value={reason} onChange={e=>setReason(e.target.value)} />
+        <Button disabled={saving || !Number(delta)}>Confirm adjustment</Button>
+      </form>
+    </DialogContent></Dialog>
+  </RecordOverview>;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Button variant="ghost" size="icon" asChild>
-          <Link to="/inventory"><ArrowLeft className="h-4 w-4" /></Link>
+          <Link aria-label="Cancel" to={isNew?mode.back:`/inventory/${id}`} onClick={()=>!isNew && fetchItem()}><ArrowLeft className="h-4 w-4" /></Link>
         </Button>
         <div className="flex-1">
           <h1 className="text-3xl font-bold">{isNew ? 'New Item' : item.name}</h1>
@@ -302,26 +357,26 @@ export default function InventoryDetail() {
             
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <Label>SKU *</Label>
-                <Input value={item.sku} onChange={(e) => setItem({ ...item, sku: e.target.value })} />
+                <Label htmlFor="sku">SKU *</Label>
+                <Input id="sku" aria-label="SKU" value={item.sku} onChange={(e) => setItem({ ...item, sku: e.target.value })} />
               </div>
               <div className="space-y-2">
-                <Label>Category</Label>
-                <Input value={item.category || ''} onChange={(e) => setItem({ ...item, category: e.target.value })} />
+                <Label htmlFor="category">Category</Label>
+                <Input id="category" value={item.category || ''} onChange={(e) => setItem({ ...item, category: e.target.value })} />
               </div>
             </div>
             <div className="space-y-2">
-              <Label>Name *</Label>
-              <Input value={item.name} onChange={(e) => setItem({ ...item, name: e.target.value })} />
+              <Label htmlFor="name">Name *</Label>
+              <Input id="name" value={item.name} onChange={(e) => setItem({ ...item, name: e.target.value })} />
             </div>
             <div className="space-y-2">
-              <Label>Description</Label>
-              <Textarea value={item.description || ''} onChange={(e) => setItem({ ...item, description: e.target.value })} />
+              <Label htmlFor="description">Description</Label>
+              <Textarea id="description" value={item.description || ''} onChange={(e) => setItem({ ...item, description: e.target.value })} />
             </div>
             <div className="space-y-2">
               <Label>Unit</Label>
               <Select value={item.unit || 'each'} onValueChange={(v) => setItem({ ...item, unit: v })}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger aria-label="Unit"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="each">Each</SelectItem>
                   <SelectItem value="hour">Hour</SelectItem>
@@ -332,8 +387,8 @@ export default function InventoryDetail() {
               </Select>
             </div>
             <div className="flex items-center gap-2">
-              <Switch checked={item.is_active} onCheckedChange={(v) => setItem({ ...item, is_active: v })} />
-              <Label>Active</Label>
+              <Switch id="active" checked={!!item.is_active} onCheckedChange={(v) => setItem({ ...item, is_active: v })} />
+              <Label htmlFor="active">Active</Label>
             </div>
           </CardContent>
         </Card>
@@ -343,8 +398,8 @@ export default function InventoryDetail() {
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <Label>Unit Cost</Label>
-                <Input 
+                <Label htmlFor="unit-cost">Unit Cost</Label>
+                <Input id="unit-cost"
                   type="number" 
                   step="0.01" 
                   value={item.unit_cost || ''} 
@@ -352,8 +407,8 @@ export default function InventoryDetail() {
                 />
               </div>
               <div className="space-y-2">
-                <Label>Sales Price</Label>
-                <Input 
+                <Label htmlFor="sales-price">Sales Price</Label>
+                <Input id="sales-price"
                   type="number" 
                   step="0.01" 
                   value={item.sales_price || ''} 
@@ -378,13 +433,13 @@ export default function InventoryDetail() {
                 <Label>Current Stock</Label>
                 <Input 
                   type="number" 
-                  value={item.current_stock || ''} 
+                  disabled={!isNew} aria-label="Current stock" value={item.current_stock || ''}
                   onChange={(e) => setItem({ ...item, current_stock: parseInt(e.target.value) || 0 })} 
                 />
               </div>
               <div className="space-y-2">
-                <Label>Reorder Level</Label>
-                <Input 
+                <Label htmlFor="reorder">Reorder Level</Label>
+                <Input id="reorder"
                   type="number" 
                   value={item.reorder_level || ''} 
                   onChange={(e) => setItem({ ...item, reorder_level: parseInt(e.target.value) || 0 })} 
@@ -412,14 +467,14 @@ export default function InventoryDetail() {
                       {record.type === 'price_change' ? (
                         <>
                           <div className="flex gap-3">
-                            <RefreshCw className="h-4 w-4 text-blue-500 dark:text-blue-400 mt-1" />
+                            <RefreshCw className="h-4 w-4 text-blue-500 mt-1" />
                             <div>
                               <div className="text-sm font-medium flex items-center gap-2">
                                 Price Change
                                 <Badge variant="outline">Pricing</Badge>
                               </div>
                               <div className="text-xs text-muted-foreground mt-1">
-                                {new Date(record.date).toLocaleDateString('en-AU', {
+                                {parseDateOnly(record.date.slice(0, 10)).toLocaleDateString('en-AU', {
                                   year: 'numeric', month: 'short', day: 'numeric',
                                   hour: '2-digit', minute: '2-digit',
                                 })}
@@ -431,10 +486,10 @@ export default function InventoryDetail() {
                           </div>
                           <div className="text-right text-sm">
                             {(record.oldCost !== record.newCost) && (
-                              <div>Cost: {formatCurrency(record.oldCost ?? 0)} → {formatCurrency(record.newCost ?? 0)}</div>
+                              <div>Cost: {formatCurrency(record.oldCost)} → {formatCurrency(record.newCost)}</div>
                             )}
                             {(record.oldPrice !== record.newPrice) && (
-                              <div>Price: {formatCurrency(record.oldPrice ?? 0)} → {formatCurrency(record.newPrice ?? 0)}</div>
+                              <div>Price: {formatCurrency(record.oldPrice)} → {formatCurrency(record.newPrice)}</div>
                             )}
                           </div>
                         </>
@@ -454,7 +509,7 @@ export default function InventoryDetail() {
                                 {getMovementBadge(record.movementType || '')}
                               </div>
                               <div className="text-xs text-muted-foreground mt-1">
-                                {new Date(record.date).toLocaleDateString('en-AU', {
+                                {parseDateOnly(record.date.slice(0, 10)).toLocaleDateString('en-AU', {
                                   year: 'numeric', month: 'short', day: 'numeric',
                                   hour: '2-digit', minute: '2-digit',
                                 })}
@@ -462,12 +517,12 @@ export default function InventoryDetail() {
                             </div>
                           </div>
                           <div className="text-right text-sm">
-                            <div className={record.movementType === 'consume' ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}>
+                            <div className={record.movementType === 'consume' ? 'text-red-600' : 'text-green-600'}>
                               {record.movementType === 'consume' ? '-' : '+'}{record.quantity} {item.unit}
                             </div>
                             {record.unitCost && (
                               <div className="text-muted-foreground text-xs">
-                                @ {formatCurrency(record.unitCost ?? 0)}/{item.unit}
+                                @ {formatCurrency(record.unitCost)}/{item.unit}
                               </div>
                             )}
                           </div>

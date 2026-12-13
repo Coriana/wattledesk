@@ -1,19 +1,22 @@
+import { Button } from '@/components/ui/button';
+import { downloadCsv } from '@/lib/csv';
 import { useEffect, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { Link } from 'react-router-dom';
-import { differenceInDays } from 'date-fns';
-import { Download } from 'lucide-react';
+import { differenceInCalendarDays, parseISO } from 'date-fns';
 import { useBranding } from '@/contexts/BrandingContext';
-import { formatDisplayDate } from '@/lib/dates';
-import { downloadCsv } from '@/lib/csv';
+import { displayDate } from '@/lib/formatting';
 
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
+const ageRanges = [
+  { max: 0, label: 'Current', variant: 'default', tone: 'text-success' },
+  { max: 30, label: '1-30 Days', variant: 'outline', tone: 'text-warning' },
+  { max: 60, label: '31-60 Days', variant: 'secondary', tone: 'text-warning' },
+  { max: 90, label: '61-90 Days', variant: 'destructive', tone: 'text-destructive' },
+  { max: Infinity, label: '91+ Days', variant: 'destructive', tone: 'text-destructive' },
+] as const;
 
 interface Receivable {
   id: string;
@@ -25,21 +28,14 @@ interface Receivable {
   amount_paid: number;
   outstanding: number;
   days_overdue: number;
-  bucket: string;
+  bucket: typeof ageRanges[number];
 }
 
-interface AgingBuckets {
-  current: number;
-  days30: number;
-  days60: number;
-  days90: number;
-  total: number;
-}
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export default function AgedReceivablesReport() {
   const [loading, setLoading] = useState(true);
   const [receivables, setReceivables] = useState<Receivable[]>([]);
-  const [buckets, setBuckets] = useState<AgingBuckets>({ current: 0, days30: 0, days60: 0, days90: 0, total: 0 });
   const { formatCurrency } = useBranding();
 
   async function fetchReport() {
@@ -54,38 +50,18 @@ export default function AgedReceivablesReport() {
 
     const today = new Date();
     const receivableList: Receivable[] = [];
-    const agingBuckets: AgingBuckets = { current: 0, days30: 0, days60: 0, days90: 0, total: 0 };
 
     (invoices || []).forEach(inv => {
       const outstanding = (inv.total || 0) - (inv.amount_paid || 0);
       if (outstanding <= 0) return;
 
-      const dueDate = new Date(inv.due_date);
-      const daysOverdue = differenceInDays(today, dueDate);
-
-      let bucket = 'Current';
-      if (daysOverdue > 90) {
-        bucket = '90+ Days';
-        agingBuckets.days90 += outstanding;
-      } else if (daysOverdue > 60) {
-        bucket = '61-90 Days';
-        agingBuckets.days60 += outstanding;
-      } else if (daysOverdue > 30) {
-        bucket = '31-60 Days';
-        agingBuckets.days30 += outstanding;
-      } else if (daysOverdue > 0) {
-        bucket = '1-30 Days';
-        agingBuckets.days30 += outstanding;
-      } else {
-        agingBuckets.current += outstanding;
-      }
-
-      agingBuckets.total += outstanding;
+      const daysOverdue = differenceInCalendarDays(today, parseISO(inv.due_date || inv.issue_date)) || 0;
+      const bucket = ageRanges.find(range => daysOverdue <= range.max);
 
       receivableList.push({
         id: inv.id,
         invoice_number: inv.invoice_number,
-        client_name: (inv.clients as any)?.name || 'Unknown',
+        client_name: inv.clients?.name || 'Unknown',
         issue_date: inv.issue_date,
         due_date: inv.due_date,
         total: inv.total || 0,
@@ -97,13 +73,16 @@ export default function AgedReceivablesReport() {
     });
 
     setReceivables(receivableList);
-    setBuckets(agingBuckets);
     setLoading(false);
   }
 
   useEffect(() => {
     fetchReport();
   }, []);
+
+  if (loading) {
+    return <div className="text-muted-foreground">Loading...</div>;
+  }
 
   function handleExportCsv() {
     const headers = ['Invoice', 'Client', 'Issue Date', 'Due Date', 'Total', 'Paid', 'Outstanding', 'Aging Bucket', 'Days Overdue'];
@@ -115,80 +94,40 @@ export default function AgedReceivablesReport() {
       round2(inv.total),
       round2(inv.amount_paid),
       round2(inv.outstanding),
-      inv.bucket,
+      inv.bucket.label,
       inv.days_overdue,
     ]);
 
     downloadCsv('aged-receivables.csv', headers, rows);
   }
 
-  const getBucketColor = (bucket: string) => {
-    switch (bucket) {
-      case 'Current': return 'default';
-      case '1-30 Days': return 'outline';
-      case '31-60 Days': return 'secondary';
-      case '61-90 Days': return 'destructive';
-      case '90+ Days': return 'destructive';
-      default: return 'default';
-    }
-  };
-
-  if (loading) {
-    return <div className="text-muted-foreground">Loading...</div>;
-  }
-
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 md:grid-cols-5">
-        <Card>
+      <Button variant="outline" onClick={handleExportCsv} disabled={loading}>Export CSV</Button>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
+        {ageRanges.map(range => <Card key={range.label}>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">Current</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">{range.label}</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold text-green-600 dark:text-green-400">{formatCurrency(buckets.current)}</div>
+            <div className={`text-2xl font-bold ${range.tone}`}>
+              {formatCurrency(receivables.reduce((sum, row) => row.bucket === range ? sum + row.outstanding : sum, 0))}
+            </div>
           </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">1-30 Days</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-yellow-600 dark:text-yellow-400">{formatCurrency(buckets.days30)}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">31-60 Days</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-orange-600 dark:text-orange-400">{formatCurrency(buckets.days60)}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">90+ Days</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-red-600 dark:text-red-400">{formatCurrency(buckets.days90)}</div>
-          </CardContent>
-        </Card>
+        </Card>)}
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">Total Outstanding</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{formatCurrency(buckets.total)}</div>
+            <div className="text-2xl font-bold">{formatCurrency(receivables.reduce((sum, row) => sum + row.outstanding, 0))}</div>
           </CardContent>
         </Card>
       </div>
 
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader>
           <CardTitle>Outstanding Invoices</CardTitle>
-          <Button variant="outline" onClick={handleExportCsv} disabled={receivables.length === 0}>
-            <Download className="h-4 w-4 mr-2" />
-            Export CSV
-          </Button>
         </CardHeader>
         <CardContent>
           <Table>
@@ -220,14 +159,14 @@ export default function AgedReceivablesReport() {
                       </Link>
                     </TableCell>
                     <TableCell>{inv.client_name}</TableCell>
-                    <TableCell>{formatDisplayDate(inv.issue_date)}</TableCell>
-                    <TableCell>{formatDisplayDate(inv.due_date)}</TableCell>
+                    <TableCell>{displayDate(inv.issue_date)}</TableCell>
+                    <TableCell>{displayDate(inv.due_date)}</TableCell>
                     <TableCell className="text-right">{formatCurrency(inv.total)}</TableCell>
                     <TableCell className="text-right">{formatCurrency(inv.amount_paid)}</TableCell>
                     <TableCell className="text-right font-medium">{formatCurrency(inv.outstanding)}</TableCell>
                     <TableCell>
-                      <Badge variant={getBucketColor(inv.bucket) as any}>
-                        {inv.bucket}
+                      <Badge variant={inv.bucket.variant}>
+                        {inv.bucket.label}
                         {inv.days_overdue > 0 && ` (${inv.days_overdue}d)`}
                       </Badge>
                     </TableCell>

@@ -1,4 +1,4 @@
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/contexts/PermissionContext';
 
@@ -13,9 +13,10 @@ export default function ProtectedRoute({
   children, 
   resource,
   action = 'read',
-  fallback = '/dashboard'
+  fallback = '/'
 }: ProtectedRouteProps) {
   const { user, loading: authLoading } = useAuth();
+  const { pathname, search } = useLocation();
   const { canRead, canWrite, loading: permLoading } = usePermissions();
 
   if (authLoading || permLoading) {
@@ -27,7 +28,7 @@ export default function ProtectedRoute({
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" state={{from:pathname+search}} replace />;
   }
 
   // If a resource is specified, check permissions

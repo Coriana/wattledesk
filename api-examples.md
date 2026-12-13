@@ -1,6 +1,6 @@
 # API Examples
 
-This document provides examples for using the Client-Flow API with API keys.
+This document provides examples for using the WattleDesk API with API keys.
 
 ## Authentication
 
@@ -25,7 +25,7 @@ http://localhost:3001/api/external
 | `clients` | `/clients` | Customer accounts |
 | `jobs` | `/jobs` | Jobs/projects |
 | `invoices` | `/invoices` | Invoices |
-| `payments` | `/payments` | Payment records |
+| `payments` | `/payments` | Payment records (read only; use Record payment for receipts) |
 | `assets` | `/assets` | Fixed assets |
 | `issues` | `/issues` | Issues/tickets |
 | `vendors` | `/vendors` | Vendor/supplier records |
@@ -34,7 +34,7 @@ http://localhost:3001/api/external
 | `timesheets` | `/timesheets` | Time entries |
 | `bank-accounts` | `/bank-accounts` | Bank accounts |
 | `bank-transactions` | `/bank-transactions` | Bank transactions |
-| `profiles` | `/profiles` | User profiles |
+| `profiles` | `/profiles` | Team directory (read only) |
 | `locations` | `/locations` | Locations |
 | `kb-articles` | `/kb-articles` | Knowledge base articles |
 
@@ -139,7 +139,7 @@ curl -X GET "http://localhost:3001/api/external/jobs" \
 
 ### Create a Job
 
-**Note:** `job_number` is auto-generated if not provided (format: `JOB-YYYY-NNNN`).
+Omit `job_number` to use the workspace counter (default: `JOB-00001`).
 
 **Valid status values:** `prospect`, `active`, `on_hold`, `complete`, `archived`
 
@@ -168,9 +168,9 @@ curl -X GET "http://localhost:3001/api/external/invoices" \
 
 ### Create an Invoice
 
-**Note:** `invoice_number` is auto-generated if not provided (format: `INV-YYYY-NNNN`).
+Omit `invoice_number` to use the workspace counter (default: `INV-00001`).
 
-**Valid status values:** `draft`, `sent`, `paid`, `overdue`, `cancelled`
+The external API can create and edit drafts. Issue invoices and apply payments in WattleDesk.
 
 ```bash
 curl -X POST "http://localhost:3001/api/external/invoices" \
@@ -181,7 +181,7 @@ curl -X POST "http://localhost:3001/api/external/invoices" \
     "issue_date": "2026-01-25",
     "due_date": "2026-02-08",
     "subtotal": 1000,
-    "tax": 100,
+    "tax_total": 100,
     "total": 1100,
     "status": "draft"
   }'

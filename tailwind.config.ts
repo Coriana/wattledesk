@@ -13,7 +13,11 @@ export default {
       },
     },
     extend: {
+      fontFamily: { sans: ['Inter Variable', 'system-ui', 'sans-serif'] },
       colors: {
+        canvas: 'hsl(var(--canvas))',
+        success: 'hsl(var(--success))',
+        warning: 'hsl(var(--warning))',
         border: "hsl(var(--border))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",
@@ -87,5 +91,5 @@ export default {
       },
     },
   },
-  plugins: [require("tailwindcss-animate")],
+  plugins: [require("tailwindcss-animate"), require("@tailwindcss/typography")],
 } satisfies Config;

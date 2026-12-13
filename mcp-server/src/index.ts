@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 /**
- * Client Flow MCP server.
+ * WattleDesk MCP server.
  *
  * A local Model Context Protocol server (stdio transport) that lets an AI
- * agent drive the Client Flow app through its external REST API using a
+ * agent drive the WattleDesk app through its external REST API using a
  * scoped API key. All access is ultimately gated server-side by the key's
  * scopes and the owning user's role — this server adds no privileges.
  *
  * Configuration (environment variables):
- *   CLIENTFLOW_API_URL  base URL of the app, e.g. http://localhost:3001/api
- *   CLIENTFLOW_API_KEY  an API key created at /api-keys (looks like sk_live_...)
+ *   WATTLEDESK_API_URL  base URL of the app, e.g. http://localhost:3001/api
+ *   WATTLEDESK_API_KEY  an API key created at /api-keys (looks like sk_live_...)
+ * Legacy CLIENTFLOW_API_URL and CLIENTFLOW_API_KEY are accepted as fallbacks.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -19,23 +20,23 @@ import { z } from "zod";
 import {
   apiRequest,
   buildExternalBaseUrl,
-  ClientFlowApiError,
-  type ClientFlowConfig,
+  WattleDeskApiError,
+  type WattleDeskConfig,
 } from "./api-client.js";
 import { RESOURCES, RESOURCE_PERMISSION_GROUPS, type Resource } from "./resources.js";
 
-function loadConfig(): ClientFlowConfig {
-  const rawUrl = process.env.CLIENTFLOW_API_URL;
-  const apiKey = process.env.CLIENTFLOW_API_KEY;
+function loadConfig(): WattleDeskConfig {
+  const rawUrl = process.env.WATTLEDESK_API_URL || process.env.CLIENTFLOW_API_URL;
+  const apiKey = process.env.WATTLEDESK_API_KEY || process.env.CLIENTFLOW_API_KEY;
 
   const missing: string[] = [];
-  if (!rawUrl) missing.push("CLIENTFLOW_API_URL");
-  if (!apiKey) missing.push("CLIENTFLOW_API_KEY");
+  if (!rawUrl) missing.push("WATTLEDESK_API_URL");
+  if (!apiKey) missing.push("WATTLEDESK_API_KEY");
   if (missing.length > 0) {
     // Never print the key itself.
     console.error(
-      `clientflow-mcp: missing required environment variable(s): ${missing.join(", ")}.\n` +
-        "Set CLIENTFLOW_API_URL (e.g. http://localhost:3001/api) and CLIENTFLOW_API_KEY " +
+      `wattledesk-mcp: missing required environment variable(s): ${missing.join(", ")}.\n` +
+        "Set WATTLEDESK_API_URL (e.g. http://localhost:3001/api) and WATTLEDESK_API_KEY " +
         "(an API key from /api-keys) before starting the server."
     );
     process.exit(1);
@@ -46,7 +47,7 @@ function loadConfig(): ClientFlowConfig {
 
 const resourceEnum = z.enum(RESOURCES as unknown as [Resource, ...Resource[]]);
 
-/** Wrap a tool body so a ClientFlowApiError becomes an MCP tool error instead of crashing. */
+/** Wrap a tool body so a WattleDeskApiError becomes an MCP tool error instead of crashing. */
 async function toToolResult(run: () => Promise<unknown>) {
   try {
     const data = await run();
@@ -55,7 +56,7 @@ async function toToolResult(run: () => Promise<unknown>) {
     };
   } catch (err) {
     const message =
-      err instanceof ClientFlowApiError
+      err instanceof WattleDeskApiError
         ? err.message
         : `Unexpected error: ${(err as Error)?.message ?? String(err)}`;
     return {
@@ -65,8 +66,8 @@ async function toToolResult(run: () => Promise<unknown>) {
   }
 }
 
-function createServer(config: ClientFlowConfig): McpServer {
-  const server = new McpServer({ name: "clientflow-mcp", version: "0.1.0" });
+function createServer(config: WattleDeskConfig): McpServer {
+  const server = new McpServer({ name: "wattledesk-mcp", version: "0.1.0" });
 
   server.registerTool(
     "list_resources",
@@ -208,10 +209,10 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   // Log to stderr so it doesn't corrupt the stdio JSON-RPC stream on stdout.
-  console.error("clientflow-mcp: ready (stdio)");
+  console.error("wattledesk-mcp: ready (stdio)");
 }
 
 main().catch((err) => {
-  console.error("clientflow-mcp: fatal error:", err);
+  console.error("wattledesk-mcp: fatal error:", err);
   process.exit(1);
 });

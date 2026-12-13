@@ -2,18 +2,22 @@ services:
   app:
     build: .
     ports:
-      - "${APP_PORT:-3001}:3001"
+      - "${APP_PORT:-18101}:18101"
     volumes:
       # Mount data directory for database persistence
-      - ./data:/app/data
+      - ${DATA_DIR:-./data}:/app/data
       # Mount uploads directory for file storage
-      - ./server/uploads:/app/server/uploads
+      - ${UPLOADS_DIR:-${DATA_DIR:-./data}/uploads}:/app/server/uploads
     environment:
       - NODE_ENV=production
-      - API_PORT=3001
+      - API_PORT=18101
       - DATABASE_PATH=/app/data/app.db
-      - JWT_SECRET=${JWT_SECRET:-change-me-in-production}
-      - CORS_ORIGIN=${CORS_ORIGIN:-*}
+      - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env}
+      - APP_URL=${APP_URL:-http://localhost:${APP_PORT:-18101}}
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:${APP_PORT:-18101}}
+      - BACKUP_DIR=${BACKUP_DIR:-/app/data/backups}
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+      - BACKUP_RETENTION=${BACKUP_RETENTION:-7}
       # Mail settings (optional)
       - SMTP_HOST=${SMTP_HOST:-}
       - SMTP_PORT=${SMTP_PORT:-587}
@@ -22,7 +26,7 @@ services:
       - SMTP_FROM=${SMTP_FROM:-}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3001/api/health"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:18101/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3
