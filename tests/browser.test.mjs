@@ -193,6 +193,33 @@ test('suggested credit is adjustable and cash reports exclude transfers', async 
   const jobs = (await download(page, 'Export CSV')).toString();
   assert.match(jobs, /Client,Status,.*Expenses,Purchases,Materials/);
   assert.match(jobs, /J-01,Pier repairs,Atlas Marine,active/);
+  const jobReport = page.getByRole('table', { name: 'Profitability by job' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await jobReport.locator('tbody').getByText('Margin', { exact: true }).waitFor();
+  assert.ok(await jobReport.evaluate(table => table.scrollWidth <= table.parentElement.clientWidth));
+});
+
+test('an open mobile receipt survives another payment and rejects the old balance', async t => {
+  const id = await invoice('TABS-01');
+  await markSent(app, token, id);
+  const page = await openPage(t, '/invoices/' + id, { mobile: true });
+  await button(page, 'Record payment').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Reference').fill('Payment in progress');
+  await request(app).post('/api/functions/workspace/receive').set('Authorization', `Bearer ${token}`)
+    .send({ invoice_id: id, amount: 40, credit: 0, date: '2026-07-20', method: 'cash', reference: 'Other tab', notes: '' }).expect(200);
+  await page.clock.setFixedTime(new Date(Date.now() + 31_000));
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('main').getByText('Other tab', { exact: true }).waitFor({ state: 'attached' });
+  assert.equal(await dialog.getByLabel('Reference').inputValue(), 'Payment in progress');
+  const submit = button(dialog, 'Record £100.00 received');
+  assert.ok(await submit.evaluate(el => el.getBoundingClientRect().bottom <= window.innerHeight));
+  await submit.click();
+  await dialog.getByRole('alert').filter({ hasText: /Another payment changed the balance/ }).waitFor();
+  assert.equal(db.prepare('SELECT amount_paid FROM invoices WHERE id=?').pluck().get(id), 40);
+  await button(dialog, 'Close').click();
+  await button(page, 'Record payment').click();
+  assert.equal(Number(await dialog.getByLabel('Amount received').inputValue()), 60);
 });
 
 test('a purchases-only role can open Payments without income or net figures', async t => {

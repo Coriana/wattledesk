@@ -28,9 +28,10 @@ const taxAmount = (l:Line) => round(net(l)*l.tax_rate/100);
 export default function InvoiceDetail() {
   const { id } = useParams();
   const { user } = useAuth();
-  const { canRead } = usePermissions();
+  const { canRead, canWrite } = usePermissions();
   const [params] = useSearchParams();
   const [editing, setEditing] = useState(id === 'new');
+  const [receiving, setReceiving] = useState(false);
   const job = useJob(id === 'new' && canRead('jobs') ? params.get('job') : null);
   const { data, error, refetch } = useQuery({
     queryKey:['invoice',user.id,id],
@@ -43,13 +44,19 @@ export default function InvoiceDetail() {
   const { back } = useWorkspace(data?.invoice?.invoice_number);
   if (error || job.error) return <ErrorState message={(error || job.error).message} retry={() => {refetch();if (job.error) job.refetch();}} />;
   if (!data || job.isLoading) return <LoadingState />;
-  return <DocumentWorkspace key={`${id}-${data.invoice?.updated_at}-${data.invoice?.status}-${data.invoice?.amount_paid}`}
-    data={data} initialJob={job.data} back={back} refresh={refetch} editing={editing} setEditing={setEditing} />;
+  const canReceive = canWrite('invoices') && canWrite('payments');
+  return <>
+    <DocumentWorkspace key={`${id}-${data.invoice?.updated_at}-${data.invoice?.status}-${data.invoice?.amount_paid}`}
+      data={data} initialJob={job.data} back={back} refresh={refetch} editing={editing} setEditing={setEditing}
+      onReceive={canReceive ? () => setReceiving(true) : undefined} />
+    {/* A refreshed invoice can change the workspace key. Keep the user's receipt and its original balance until submission. */}
+    {receiving && canReceive && <ReceivePayment invoiceId={id} close={()=>setReceiving(false)} saved={refetch} />}
+  </>;
 }
 
-function DocumentWorkspace({ data, initialJob, back, refresh, editing, setEditing }: {
+function DocumentWorkspace({ data, initialJob, back, refresh, editing, setEditing, onReceive }: {
   data: BillingData; initialJob?: JobWorkspace; back: string; refresh: () => void;
-  editing: boolean; setEditing: (value: boolean) => void;
+  editing: boolean; setEditing: (value: boolean) => void; onReceive?: () => void;
 }) {
   const { invoice, company, clients, jobs, taxes, payments, history } = data;
   const { canWrite, canRead } = usePermissions();
@@ -157,7 +164,7 @@ function DocumentWorkspace({ data, initialJob, back, refresh, editing, setEditin
         <Button variant="outline" disabled={busy} onClick={()=>action.mutate('download')}><Download />Download PDF</Button>
         {writable && !['void','written_off'].includes(invoice.status) && <Button variant="outline" disabled={busy} onClick={handleEmail}><Mail />{open?'Send reminder':'Email invoice'}</Button>}
         {writable && invoice.status==='draft' && <Button disabled={busy} onClick={()=>action.mutate('sent')}><Check />Mark as sent</Button>}
-        {writable && open && canWrite('payments') && <Button onClick={()=>setDialog('payment')}><CreditCard />Record payment</Button>}
+        {open && onReceive && <Button onClick={onReceive}><CreditCard />Record payment</Button>}
       </>}
     </PageHeader>
     {editing ? <form className="space-y-4" onSubmit={e=>{e.preventDefault();if (!busy) action.mutate('save');}}>
@@ -236,8 +243,7 @@ function DocumentWorkspace({ data, initialJob, back, refresh, editing, setEditin
         </section>
       </aside>
     </div>}
-    {dialog==='payment' && <ReceivePayment invoiceId={invoice.id} close={()=>setDialog('')} saved={refresh} />}
-    {dialog && dialog!=='payment' && <Dialog open onOpenChange={v=>!v && setDialog('')}>
+    {dialog && <Dialog open onOpenChange={v=>!v && setDialog('')}>
       <DialogContent aria-describedby={undefined}>
         <DialogTitle>{dialog==='email' ? open?'Send reminder':'Email invoice' : dialog==='void'?'Void this invoice?':'Write off the outstanding balance?'}</DialogTitle>
         <form className="space-y-4" onSubmit={e=>{e.preventDefault();if (!busy) action.mutate(dialog);}}>

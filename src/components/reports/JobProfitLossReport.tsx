@@ -38,6 +38,7 @@ const columns = [
 
 const round2 = (value: number) => Math.round(value * 100) / 100;
 const margin = (job: JobMargin) => job.income ? 100 * job.profit / job.income : null;
+const compactLabel = 'mb-1 block text-xs font-normal text-muted-foreground xl:hidden print:hidden';
 
 export default function JobProfitLossReport() {
   const [params] = useSearchParams();
@@ -105,32 +106,37 @@ export default function JobProfitLossReport() {
       </p>
       {uncostedHours > 0 && <p className="text-warning">{round2(uncostedHours)} hours have no labour cost rate and contribute zero cost.</p>}
       <section className="panel overflow-auto">
-        <table className="w-full whitespace-nowrap text-right [&_td]:px-4 [&_th]:px-4">
-          <thead>
+        <table aria-label="Profitability by job" className="block w-full text-left text-[13px] xl:table xl:text-right print:table print:text-right print:text-[10px] xl:[&_td]:px-2 [&_th]:px-2">
+          <thead className="hidden xl:table-header-group print:table-header-group">
             <tr>
               <th scope="col" className="text-left">Job</th>
               <th scope="col" className="text-left">Client</th>
               <th scope="col" className="text-left">Status</th>
               {columns.map(([key, label]) => <th scope="col" key={key}>{label}</th>)}
               <th scope="col">Margin</th>
-              <th scope="col">Uncosted Hours</th>
+              <th scope="col">Uncosted hours</th>
             </tr>
           </thead>
-          <tbody className="divide-y">
+          <tbody className="block divide-y xl:table-row-group print:table-row-group">
             {data.map(job => {
               const percent = margin(job);
               return (
-                <tr key={job.id}>
-                  <td className="text-left"><Link className="quiet-link" to={`/jobs/${job.id}`}>{job.job_number} · {job.name}</Link></td>
-                  <td className="text-left">{clientName(job) ?? '—'}</td>
-                  <td className="text-left">{job.status ? <StatusBadge value={job.status} /> : '—'}</td>
-                  {columns.map(([key]) => (
-                    <td key={key} className={cn(key === 'profit' && (job.profit >= 0 ? 'font-medium text-success' : 'font-medium text-destructive'))}>
+                <tr key={job.id} className="grid break-inside-avoid grid-cols-3 gap-3 p-4 [overflow-wrap:anywhere] xl:table-row print:table-row max-xl:[&_td]:py-0">
+                  <td className="col-span-2 text-left xl:min-w-32">
+                    <Link className="quiet-link" to={`/jobs/${job.id}`}>{job.job_number} · {job.name}</Link>
+                  </td>
+                  <td className="col-span-3 text-left max-xl:text-muted-foreground xl:min-w-20">
+                    <span className="sr-only xl:hidden print:hidden">Client: </span>{clientName(job) ?? '—'}
+                  </td>
+                  <td className="col-start-3 row-start-1 text-right xl:text-left">{job.status ? <StatusBadge value={job.status} /> : '—'}</td>
+                  {columns.map(([key, label]) => (
+                    <td key={key} className={cn('xl:whitespace-nowrap', key === 'profit' && (job.profit >= 0 ? 'font-medium text-success' : 'font-medium text-destructive'))}>
+                      <span className={compactLabel}>{label}</span>
                       {job[key] == null ? '—' : money(job[key])}
                     </td>
                   ))}
-                  <td>{percent == null ? '—' : `${percent.toFixed(1)}%`}</td>
-                  <td>{round2(job.uncosted_hours)}</td>
+                  <td className="xl:whitespace-nowrap"><span className={compactLabel}>Margin</span>{percent == null ? '—' : `${percent.toFixed(1)}%`}</td>
+                  <td><span className={compactLabel}>Uncosted hours</span>{round2(job.uncosted_hours)}</td>
                 </tr>
               );
             })}
